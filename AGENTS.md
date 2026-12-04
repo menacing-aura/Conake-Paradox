@@ -42,6 +42,128 @@ The repository currently contains:
 
 The existing kernel source is an early bootstrap only. Do **not** claim that Paradox OS is fully bootable, installable, production-ready, or hardware-ready unless that has actually been implemented and tested.
 
+## Agent coordination board
+
+This section is the handoff point between the project manager, Hark, Codex, and other coding agents.
+
+### Roles
+
+- **ScriptGOD / project owner:** final product decisions and approval.
+- **ChatGPT / project manager:** architecture, milestone planning, task boundaries, review, and handoffs.
+- **Hark:** implementation agent with repository/build/test access. Hark may also handle Cloudflare work when the project actually has a web/deployment milestone.
+- **Codex:** implementation agent for bounded coding milestones.
+
+Agents should not silently take an item already assigned to another agent.
+
+### Current queue
+
+#### PDX-002 — Bootable QEMU image + debug path
+**Owner:** Hark  
+**Status:** READY  
+**Branch:** `agent/hark/pdx-002-boot`
+
+Goal:
+- make the existing Paradox kernel genuinely bootable in QEMU
+- add a reproducible boot/image build path
+- reach the existing Rust kernel entry point
+- preserve the current Paradox VGA output
+- establish serial/debug output if practical in the same bounded milestone
+- document exact build and run commands
+
+Acceptance gate:
+- clean build succeeds
+- a bootable image is produced
+- QEMU launches it
+- the Paradox kernel reaches `_start()`
+- visible or serial output proves successful kernel entry
+- all commands and test results are recorded truthfully
+
+Do not add keyboard, memory management, heap, userspace, GUI, Linux, or unrelated subsystems in PDX-002.
+
+#### PDX-003 — Exceptions, interrupts, timer, and keyboard input
+**Owner:** Codex  
+**Status:** BLOCKED ON PDX-002  
+**Planned branch:** `agent/codex/pdx-003-interrupts-keyboard`
+
+Goal:
+- establish an IDT/exception path
+- handle CPU exceptions safely enough to diagnose failures
+- add interrupt-controller/timer groundwork appropriate to the chosen boot/runtime setup
+- receive keyboard input through interrupts
+- demonstrate key events in QEMU via serial or text output
+
+Acceptance gate:
+- exception handling is testable
+- timer interrupts are observable
+- keyboard interrupt input is observable
+- no polling-only fake keyboard milestone
+- QEMU test procedure is documented
+
+#### PDX-004 — Physical + virtual memory managers
+**Owner:** Hark  
+**Status:** BLOCKED ON PDX-003  
+**Planned branch:** `agent/hark/pdx-004-memory`
+
+Goal:
+- consume the boot-provided memory map correctly
+- implement physical frame allocation
+- establish controlled page-table / virtual-memory management
+- reserve kernel/boot-critical regions
+- expose small, documented kernel interfaces for later heap work
+
+Acceptance gate:
+- allocator/page mapping tests or deterministic debug checks pass in QEMU
+- reserved regions are not allocated
+- mapping/unmapping behavior is demonstrated
+- assumptions about the boot memory map are documented
+
+#### PDX-005 — Kernel heap
+**Owner:** Codex  
+**Status:** BLOCKED ON PDX-004  
+**Planned branch:** `agent/codex/pdx-005-kernel-heap`
+
+Goal:
+- build a kernel heap on top of the verified memory-management layer
+- provide bounded allocation/deallocation
+- avoid pulling in a heavyweight allocator without justification
+- add allocation stress/debug checks suitable for the current kernel stage
+
+Acceptance gate:
+- repeated allocations succeed within the configured heap
+- deallocation/reuse behavior is demonstrated
+- out-of-memory behavior fails safely
+- no `std` dependency is introduced
+
+### Coordination rules
+
+1. Work from the latest verified predecessor milestone.
+2. One milestone, one branch, one primary owner.
+3. Do not merge into `main` without explicit owner/manager approval.
+4. Before starting a blocked task, verify the predecessor branch/commit is available and tested.
+5. If an implementation decision changes an interface another queued task depends on, update this section before continuing.
+6. Record exact build/test commands and observed results in the handoff.
+7. If a task cannot meet its acceptance gate, stop and report the blocker instead of widening scope.
+8. Cloudflare/conake.com deployment work is currently **out of scope** for kernel milestones.
+
+### Handoff format
+
+When an agent finishes a milestone, add a short handoff entry here or in the milestone PR/commit notes containing:
+
+```text
+Milestone:
+Branch:
+Head commit:
+Implemented:
+Build command:
+Run/test command:
+Observed result:
+Known limitations:
+Files changed:
+Recommended next step:
+```
+
+The project manager will review the actual branch before marking the next task READY.
+
 ## Current repository layout
 
 ```text
