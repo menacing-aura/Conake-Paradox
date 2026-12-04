@@ -1,0 +1,7 @@
+/target/
+**/*.iso
+**/*.img
+**/*.bin
+.DS_Store
+.idea/
+.vscode/
