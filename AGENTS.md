@@ -1,0 +1,401 @@
+# AGENTS.md — Conake Paradox OS
+
+This file is the operating guide for AI coding agents working in this repository.
+
+Read this file before making changes.
+
+## Project identity
+
+**Product name:** Conake Paradox OS  
+**Short name:** Paradox OS  
+**Project type:** From-scratch desktop operating system  
+**Primary architecture:** x86_64  
+**Primary implementation language:** Rust  
+**Repository visibility:** PRIVATE
+
+The repository name currently contains `Conake-Paradow`. That is a repository-name typo/history artifact. The operating system itself is named **Conake Paradox OS**. Do not rename product strings to "Paradow".
+
+## Core rule
+
+Paradox OS is **not a Linux distribution**.
+
+Do not turn this project into Ubuntu, Debian, Arch, Fedora, ChromeOS, or another Linux-based system. Do not add a Linux kernel as the operating-system core.
+
+Using development tools that run on Linux is fine. Using a temporary third-party bootloader or development dependency is also acceptable when clearly isolated and replaceable.
+
+The long-term target is an independent Paradox kernel, Paradox userspace, Paradox graphics stack, Paradox system services, and Paradox application platform.
+
+## Current state
+
+Current bootstrap milestone: **v0.0.1**
+
+The repository currently contains:
+
+- A Cargo workspace.
+- A freestanding Rust kernel crate under `kernel/`.
+- `#![no_std]` and `#![no_main]`.
+- Kernel entry point: `_start()`.
+- Kernel panic handler.
+- Basic VGA text output.
+- A custom linker script.
+- Rust bare-metal target configuration for `x86_64-unknown-none`.
+
+The existing kernel source is an early bootstrap only. Do **not** claim that Paradox OS is fully bootable, installable, production-ready, or hardware-ready unless that has actually been implemented and tested.
+
+## Current repository layout
+
+```text
+.
+├── .cargo/
+│   └── config.toml
+├── kernel/
+│   ├── Cargo.toml
+│   ├── linker.ld
+│   └── src/
+│       ├── main.rs
+│       └── vga.rs
+├── .gitignore
+├── AGENTS.md
+├── Cargo.toml
+├── README.md
+└── rust-toolchain.toml
+```
+
+Expected future top-level areas may include:
+
+```text
+boot/
+kernel/
+drivers/
+userspace/
+services/
+shell/
+apps/
+packages/
+tools/
+docs/
+```
+
+Do not create large empty directory trees merely to make the project look complete.
+
+## Architecture direction
+
+The intended high-level architecture is:
+
+```text
+Firmware / UEFI
+      ↓
+Paradox boot layer
+      ↓
+Paradox Kernel
+ ├── CPU / interrupts
+ ├── physical memory
+ ├── virtual memory
+ ├── kernel heap
+ ├── scheduler
+ ├── processes / threads
+ ├── syscalls
+ ├── IPC
+ ├── device manager
+ ├── drivers
+ ├── filesystems
+ └── networking
+      ↓
+Paradox system services
+      ↓
+Paradox graphical compositor
+      ↓
+Paradox Shell
+      ↓
+Paradox applications
+```
+
+Prefer a small, understandable architecture over premature complexity.
+
+## Development order
+
+Unless the project owner explicitly changes priorities, work roughly in this order:
+
+1. Make the kernel reliably boot in QEMU.
+2. Establish serial/debug output.
+3. Handle CPU exceptions safely.
+4. Implement interrupt handling and timer support.
+5. Implement physical memory management.
+6. Implement virtual memory/page-table management.
+7. Add a kernel heap.
+8. Add keyboard/input support.
+9. Add a basic scheduler.
+10. Add processes/threads and a syscall boundary.
+11. Establish userspace.
+12. Add storage and filesystem support.
+13. Add framebuffer graphics.
+14. Build a compositor/window system.
+15. Build Paradox Shell.
+16. Build application/package infrastructure.
+17. Build Paradox Hub.
+18. Expand hardware drivers and real-machine support.
+
+Do not jump directly to a fake desktop UI and describe it as an operating system milestone when the underlying kernel milestone is incomplete.
+
+## Near-term milestone
+
+The next concrete milestone after the current bootstrap is:
+
+```text
+QEMU starts
+   ↓
+boot layer loads the Paradox kernel
+   ↓
+kernel entry point executes
+   ↓
+debug output is visible
+   ↓
+screen confirms successful kernel entry
+   ↓
+system halts safely
+```
+
+A milestone counts as complete only when there is a reproducible build/run command and the result has been tested.
+
+## Build
+
+The current source targets bare-metal x86_64 Rust.
+
+Typical kernel build:
+
+```bash
+rustup target add x86_64-unknown-none
+cargo build
+```
+
+If the build process changes, update both `README.md` and this file when appropriate.
+
+Do not invent a successful QEMU, ISO, UEFI, or hardware test result. Record tests exactly as performed.
+
+## Code rules
+
+- Prefer safe Rust where practical.
+- Keep `unsafe` blocks small and explain why they are required.
+- Avoid hidden global state when a clearer abstraction is available.
+- Keep architecture-specific code separated from architecture-neutral code as the project grows.
+- Do not add dependencies casually, especially inside the kernel.
+- The kernel must remain compatible with a freestanding environment.
+- Do not use `std` in kernel code.
+- Treat compiler warnings as problems to investigate rather than wallpaper.
+- Keep commits focused.
+- Prefer readable code over clever code.
+- Do not add generated binaries, disk images, ISO images, or build artifacts to Git unless explicitly requested.
+
+## Dependency policy
+
+Third-party crates are allowed only when they make sense for a freestanding OS and do not quietly turn Paradox into a wrapper around another OS.
+
+Before adding a major dependency, consider:
+
+- Does it support `no_std`?
+- Is it actively maintained?
+- Does it hide important kernel behavior we are supposed to own?
+- Can it be replaced later?
+- Is the dependency worth the attack surface and maintenance cost?
+
+Low-level functionality that defines Paradox itself should gradually be owned by this project.
+
+## Boot policy
+
+A third-party bootloader may be used during early development if it accelerates bringing up the kernel.
+
+If one is used:
+
+- Keep the bootloader isolated from the kernel.
+- Document which boot protocol/data structures are relied upon.
+- Do not describe the bootloader as the Paradox kernel.
+- Keep open the option of replacing it with a Paradox-controlled boot path later.
+
+## Graphics direction
+
+Paradox OS should eventually own its graphical stack.
+
+Long-term, do not depend on X11, Wayland, GNOME, KDE, or a Linux desktop environment as the Paradox desktop.
+
+The intended stack is approximately:
+
+```text
+framebuffer / GPU driver
+        ↓
+Paradox graphics primitives
+        ↓
+Paradox compositor
+        ↓
+Paradox Shell
+        ↓
+apps
+```
+
+Early framebuffer experiments are acceptable before GPU acceleration exists.
+
+## Application platform direction
+
+The long-term application system is expected to include:
+
+- Paradox-native applications.
+- A package format, tentatively `.pdx`.
+- A package manager.
+- Signed packages.
+- App manifests.
+- Permissions/capabilities.
+- Sandboxing.
+- Updates and rollback support.
+- Paradox Hub as the graphical app store.
+
+A conceptual package may look like:
+
+```text
+example.pdx
+├── manifest
+├── executable
+├── resources/
+└── signature
+```
+
+The exact format is **not frozen yet**. Do not lock the project into an incompatible package format without explicit approval.
+
+## Compatibility policy
+
+Do not promise native support for:
+
+- Windows `.exe`
+- Linux `.deb`
+- RPM packages
+- AppImage
+- Android APKs
+
+Those formats depend on APIs and runtimes Paradox does not currently implement.
+
+Compatibility layers may be explored later, but native Paradox applications come first.
+
+## Security direction
+
+Design security into the architecture rather than bolting it on after applications exist.
+
+Future work should consider:
+
+- user/kernel isolation
+- least privilege
+- capability or permission-based access
+- executable/package signatures
+- memory protection
+- process isolation
+- secure IPC
+- update verification
+- sandboxing
+- measured/secure boot possibilities
+
+Do not weaken memory safety or privilege boundaries merely to make a demo easier.
+
+## Branch and Git workflow
+
+Default branch: `main`
+
+Current early-development branch:
+
+`dev/paradox-kernel-v0.0.1`
+
+Treat `main` as the stable integration branch.
+
+For substantial work:
+
+1. Inspect the current branch and repository state.
+2. Work on a development/feature branch.
+3. Build and test.
+4. Document what was actually verified.
+5. Commit with a focused message.
+6. Merge to `main` only when requested or when the project's established workflow explicitly permits it.
+
+Never rewrite repository history, force-push, delete branches, publish releases, or change repository visibility unless explicitly instructed.
+
+## Privacy and publication
+
+This is a private project.
+
+**Do not make the repository public.**
+
+Do not:
+
+- change repository visibility
+- publish source elsewhere
+- create public mirrors
+- upload private source to unrelated services
+- create public releases
+
+unless the project owner explicitly requests it.
+
+## Documentation honesty
+
+Documentation must distinguish among:
+
+- planned
+- implemented
+- compiled
+- tested in emulator
+- tested on real hardware
+- production-ready
+
+These are not interchangeable.
+
+For example, writing a keyboard driver is not the same as verifying keyboard interrupts in QEMU. Compiling a kernel ELF is not the same as booting an OS image.
+
+## What AI agents should do before coding
+
+Before making a non-trivial change:
+
+1. Read `README.md`.
+2. Read this `AGENTS.md`.
+3. Inspect the relevant source files.
+4. Inspect the current branch and recent changes.
+5. Identify the smallest useful milestone.
+6. Make the change.
+7. Build/test what can actually be tested.
+8. Report exact results and remaining limitations.
+
+Do not fabricate missing context.
+
+## What AI agents should avoid
+
+Avoid:
+
+- replacing the project with a Linux distro
+- giant speculative rewrites
+- fake implementations that only draw UI mockups
+- claiming untested hardware support
+- adding hundreds of dependencies
+- committing build artifacts
+- changing product identity
+- exposing private source
+- silently changing architecture decisions
+- implementing ten subsystems at once
+- deleting working bootstrap code without a verified replacement
+
+## Product vision
+
+Paradox OS is intended to become a distinctive desktop operating system rather than a themed clone of an existing one.
+
+Potential long-term areas include:
+
+- Paradox Shell
+- workspaces/modes
+- native system services
+- Paradox Terminal
+- Paradox Files
+- Paradox Settings
+- Paradox Hub
+- native app SDK
+- package signing and sandboxing
+- optional system-level AI features
+
+These are roadmap ideas, not claims about current functionality.
+
+## Golden rule for future agents
+
+**Make one real layer work before pretending the next five layers exist.**
+
+The project should grow from a booting kernel into an operating system through verified milestones, not screenshots and optimistic README checkboxes.
