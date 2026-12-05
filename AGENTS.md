@@ -220,7 +220,7 @@ Acceptance gate (debug and release, QEMU):
 
 #### PDX-008H — Address-space hardening + real-hardware checkpoint
 - **Owner:** Hark (assigned by the project owner/manager, 2026-12-04)
-- **Status:** QEMU PORTION DONE — implemented and tested in QEMU (debug + release); awaiting manager review. Real-hardware portion NOT performed. See handoff.
+- **Status:** QEMU PORTION APPROVED — address-space design and debug/release QEMU evidence reviewed. Real-hardware portion still REQUIRED before PDX-008H is fully complete.
 - **Branch:** `agent/hark/pdx-008h-address-space-hardening`
 - **Base:** `dev/paradox-kernel-current` @ `1e47ed139c2fe9f9bc5fd478470429246101fcce` (PDX-008 integrated)
 
@@ -241,8 +241,9 @@ Acceptance gate:
 - no PDX-009 storage/filesystem work is added
 
 #### PDX-009 — Storage + block-device foundation
-- **Status:** BLOCKED ON PDX-008H
-- **Goal:** begin the storage stack only after the address-space hardening and hardware checkpoint are complete.
+- **Status:** MAY DEVELOP IN PARALLEL ON A SEPARATE BRANCH; DO NOT INTEGRATE UNTIL PDX-008H REAL-HARDWARE CHECKPOINT PASSES
+- **Owner:** Codex (when assigned by project owner/manager)
+- **Goal:** implement the QEMU storage/block-device foundation without changing the hardware-validation gate on `dev/paradox-kernel-current`.
 
 ### Critic review backlog — Grok review notes
 
