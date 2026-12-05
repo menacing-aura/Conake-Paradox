@@ -148,7 +148,7 @@ fn fault_code(kind: u8) -> Vec<u8> {
             code.extend_from_slice(&[0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x10, 0x00]);
         }
         b'L' => {
-            code.extend_from_slice(&[0x48, 0x8b, 0x04, 0x25, 0x00, 0xB8, 0x0B, 0x00]);
+            code.extend_from_slice(&[0x48, 0x8b, 0x04, 0x25, 0x00, 0x80, 0x0b, 0x00]);
         }
         b'X' => {
             code.extend_from_slice(&[0x48, 0xb8]);
@@ -161,7 +161,7 @@ fn fault_code(kind: u8) -> Vec<u8> {
             code.extend_from_slice(&0x8000_0000_00u64.to_le_bytes());
         }
         b'U' => code.extend_from_slice(&[0x0f, 0x0b]),
-        b'F' => code.push(0x9b),
+        b'F' => code.push(0xf4),
         _ => code.extend_from_slice(&[0xf4]),
     }
     code.extend_from_slice(&[0xcd, 0x80]);
@@ -208,7 +208,7 @@ pub fn run() {
 
     #[cfg(feature = "test-user-fault")]
     {
-        let (c, c_tid) = create_and_spawn("C", b'C');
+        let (c, c_tid) = create_and_spawn("C", b'C').expect("process C creation");
         drop(c);
         sched::join(c_tid);
     }

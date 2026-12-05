@@ -303,12 +303,6 @@ unsafe fn map_in(
     Ok(())
 }
 
-extern "C" {
-    static __paradox_text_start: u8;
-    static __paradox_text_end: u8;
-    static __paradox_writable_start: u8;
-}
-
 /// One initialized page in a new process. The rest of the page is zeroed.
 pub(crate) struct UserPage<'a> {
     pub(crate) address: u64,
@@ -361,22 +355,6 @@ impl UserAddressSpace {
                 };
                 table(root).add(index).write_volatile(entry);
             }
-        }
-
-        let (image_start, image_end) = super::kernel_layout().image;
-        let text_start = (&raw const __paradox_text_start) as u64;
-        let text_end = (&raw const __paradox_text_end) as u64;
-        let writable_start = (&raw const __paradox_writable_start) as u64;
-        for address in (image_start..image_end).step_by(PAGE_SIZE as usize) {
-            let flags = if (text_start..text_end).contains(&address) {
-                PageFlags::EXECUTABLE
-            } else if address >= writable_start {
-                PageFlags::WRITABLE
-            } else {
-                PageFlags::READ_ONLY
-            };
-            let frame = PhysFrame::from_start(address).ok_or(MapError::Misaligned)?;
-            space.map_owned_leaf(address, frame, flags)?;
         }
 
         for page in pages {
