@@ -103,7 +103,7 @@ Acceptance gate:
 
 #### PDX-004 — Physical + virtual memory managers
 - **Owner:** Hark
-- **Status:** DONE (tested in QEMU), AWAITING MANAGER REVIEW — see PDX-004 handoff below
+- **Status:** APPROVED — QEMU evidence and memory architecture reviewed; ready for integration and PDX-005
 - **Branch:** `agent/hark/pdx-004-memory`
 - **Base:** `dev/paradox-kernel-current` @ `eca4108`
 
@@ -122,7 +122,7 @@ Acceptance gate:
 
 #### PDX-005 — Kernel heap
 **Owner:** Codex  
-**Status:** BLOCKED ON PDX-004 REVIEW (interfaces listed in docs/memory.md)  
+**Status:** READY AFTER PDX-004 INTEGRATION (interfaces listed in docs/memory.md)  
 **Planned branch:** `agent/codex/pdx-005-kernel-heap`
 
 Goal:
