@@ -2,6 +2,7 @@
 #![no_main]
 
 mod arch;
+mod keyboard;
 mod serial;
 mod vga;
 
@@ -27,15 +28,15 @@ pub extern "C" fn _start() -> ! {
     vga::write_line(0, "CONAKE PARADOX OS", vga::Color::Cyan);
     vga::write_line(2, "Paradox Kernel v0.0.1", vga::Color::LightGray);
     vga::write_line(4, "Kernel entered successfully.", vga::Color::LightGreen);
-    vga::write_line(
-        6,
-        "Next: boot protocol, interrupts, memory.",
-        vga::Color::DarkGray,
-    );
+    vga::write_line(6, "Interrupt diagnostics on COM1.", vga::Color::DarkGray);
     serial::write_str("[paradox] VGA text output written\n");
 
-    serial::write_str("[paradox] halting\n");
-    arch::x86_64::halt_forever()
+    // SAFETY: the trampoline enters once with interrupts disabled on the
+    // bootstrap CPU. COM1 is ready.
+    unsafe { arch::x86_64::init_interrupts() };
+    serial::write_str("[paradox] idle: interrupts enabled\n");
+    // SAFETY: the IDT and interrupt devices are now initialized.
+    unsafe { arch::x86_64::idle() }
 }
 
 #[panic_handler]
