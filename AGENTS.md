@@ -147,7 +147,7 @@ Acceptance gate:
 
 #### PDX-006 — Scheduler + kernel threads
 - **Owner:** Hark (assigned by the project owner/manager, 2026-12-04)
-- **Status:** DONE (tested in QEMU), AWAITING MANAGER REVIEW — see PDX-006 handoff below
+- **Status:** APPROVED — scheduler architecture and QEMU verification reviewed; ready for integration
 - **Branch:** `agent/hark/pdx-006-scheduler`
 - **Base:** `dev/paradox-kernel-current` @ `8545b98ad7295a8cf1094f26691deacd1d1e7c06`
 
