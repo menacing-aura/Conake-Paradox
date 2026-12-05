@@ -14,7 +14,9 @@ SECTIONS
 
     .text : ALIGN(4K)
     {
+        __paradox_text_start = .;
         *(.text .text.*)
+        __paradox_text_end = .;
     }
 
     .rodata : ALIGN(4K)
@@ -24,6 +26,7 @@ SECTIONS
 
     .data : ALIGN(4K)
     {
+        __paradox_writable_start = .;
         *(.data .data.*)
     }
 

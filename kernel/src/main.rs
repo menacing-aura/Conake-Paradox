@@ -8,9 +8,11 @@ mod boot;
 mod heap;
 mod keyboard;
 mod memory;
+mod process;
 mod sched;
 mod serial;
 mod sync;
+mod syscall;
 mod vga;
 
 use core::fmt::Write;
@@ -68,12 +70,19 @@ pub extern "C" fn _start() -> ! {
     // The bootstrap context becomes the idle thread. Test threads start
     // running on the first timer tick after interrupts are enabled.
     sched::init();
-    spawn_or_panic("sched-test", sched::selftest::run);
+    spawn_or_panic("sched-test", scheduler_and_process_tests);
     #[cfg(feature = "test-stack-overflow")]
     spawn_or_panic("overflow", sched::selftest::overflow);
 
     serial::write_str("[paradox] idle: interrupts enabled\n");
     sched::run_idle()
+}
+
+fn scheduler_and_process_tests(arg: usize) {
+    sched::selftest::run(arg);
+    if !cfg!(feature = "test-stack-overflow") {
+        process::demo::run();
+    }
 }
 
 fn spawn_or_panic(name: &'static str, entry: sched::ThreadEntry) {

@@ -1,14 +1,16 @@
-//! x86_64 4-level page-table mechanics for the active address space.
+//! x86_64 4-level page-table mechanics.
 //!
 //! Only this file knows the entry format. Page-table frames are reached through
 //! the kernel's physical-memory window (`memory::phys_to_virt`), which today is
 //! the bootstrap identity map and later becomes a higher-half direct map.
 
+use alloc::vec::Vec;
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::memory;
 use crate::memory::frame::PhysFrame;
-use crate::memory::vm::{MapError, MapMode, PageFlags, PageSize, Translation, UnmapError};
+use crate::memory::vm::{MapError, MapMode, PageFlags, PageSize, Translation, UnmapError, PAGE_SIZE};
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
@@ -129,7 +131,11 @@ fn decode(flags_and: u64, nx_any: bool) -> PageFlags {
 
 /// Walk the tables. Effective W and U are the AND across levels; NX is the OR.
 pub fn translate(virt: u64) -> Translation {
-    let mut table_phys = active_root();
+    translate_from(active_root(), virt)
+}
+
+fn translate_from(root: u64, virt: u64) -> Translation {
+    let mut table_phys = root;
     let mut and_bits = WRITABLE | USER;
     let mut nx_any = false;
     let nx = NX_ENABLED.load(Ordering::Relaxed);
@@ -187,7 +193,11 @@ fn leaf_bits(flags: PageFlags) -> Result<u64, MapError> {
 /// Return the next-level table for `entry_pointer`, creating it if absent.
 /// Intermediate entries are PRESENT|WRITABLE, plus USER only when a user leaf
 /// needs it; NX is never set on intermediates, so the leaf decides.
-unsafe fn next_table(entry_pointer: *mut u64, user: bool) -> Result<u64, MapError> {
+unsafe fn next_table(
+    entry_pointer: *mut u64,
+    user: bool,
+    allocate_table: &mut impl FnMut() -> Option<PhysFrame>,
+) -> Result<u64, MapError> {
     let entry = unsafe { entry_pointer.read_volatile() };
     if entry & PRESENT != 0 {
         if entry & HUGE != 0 {
@@ -198,7 +208,7 @@ unsafe fn next_table(entry_pointer: *mut u64, user: bool) -> Result<u64, MapErro
         }
         return Ok(entry & ADDRESS_MASK);
     }
-    let frame = crate::memory::allocate_page_table_frame().ok_or(MapError::OutOfFrames)?;
+    let frame = allocate_table().ok_or(MapError::OutOfFrames)?;
     let new_table = table(frame.start());
     for index in 0..ENTRIES {
         // SAFETY: freshly allocated frame inside the physical window.
@@ -220,12 +230,29 @@ pub unsafe fn map_4k(
     flags: PageFlags,
     mode: MapMode,
 ) -> Result<(), MapError> {
+    // SAFETY: the caller holds the page-table lock for this active root.
+    unsafe { map_in(active_root(), virt, frame, flags, mode, memory::allocate_page_table_frame) }?;
+    // Active translations can be cached, including paging-structure entries.
+    invalidate(virt);
+    Ok(())
+}
+
+/// Install a leaf. The caller owns the inactive root or serializes active
+/// writers, and handles invalidation for live translations.
+unsafe fn map_in(
+    root: u64,
+    virt: u64,
+    frame: PhysFrame,
+    flags: PageFlags,
+    mode: MapMode,
+    mut allocate_table: impl FnMut() -> Option<PhysFrame>,
+) -> Result<(), MapError> {
     let bits = leaf_bits(flags)?;
     let user = flags.contains(PageFlags::USER);
     let [i4, i3, i2, i1] = indices(virt);
 
     // Check for a conflicting leaf before allocating any intermediate table.
-    match translate(virt) {
+    match translate_from(root, virt) {
         Translation::Mapped { size, .. } if size != PageSize::Size4K => {
             return Err(MapError::HugePageConflict)
         }
@@ -236,21 +263,168 @@ pub unsafe fn map_4k(
     }
 
     unsafe {
-        let p3 = next_table(table(active_root()).add(i4), user)?;
-        let p2 = next_table(table(p3).add(i3), user)?;
-        let p1 = next_table(table(p2).add(i2), user)?;
+        let p3 = next_table(table(root).add(i4), user, &mut allocate_table)?;
+        let p2 = next_table(table(p3).add(i3), user, &mut allocate_table)?;
+        let p1 = next_table(table(p2).add(i2), user, &mut allocate_table)?;
         let leaf = table(p1).add(i1);
-        let previous = leaf.read_volatile();
         leaf.write_volatile(frame.start() | bits);
-        if previous & PRESENT != 0 {
-            // Replacing a live translation: the old one may be cached.
-            invalidate(virt);
+    }
+    Ok(())
+}
+
+extern "C" {
+    static __paradox_text_start: u8;
+    static __paradox_text_end: u8;
+    static __paradox_writable_start: u8;
+}
+
+/// One initialized page in a new process. The rest of the page is zeroed.
+pub(crate) struct UserPage<'a> {
+    pub(crate) address: u64,
+    pub(crate) contents: &'a [u8],
+    pub(crate) executable: bool,
+}
+
+struct OwnedFrame(PhysFrame);
+
+impl OwnedFrame {
+    fn new() -> Option<Self> {
+        // Data frames also need to be writable through the kernel's physical
+        // window when initializing the image or copying syscall arguments.
+        memory::allocate_page_table_frame().map(Self)
+    }
+}
+
+impl Drop for OwnedFrame {
+    fn drop(&mut self) {
+        memory::free_frame(self.0).expect("freeing a process-owned physical frame");
+    }
+}
+
+/// Private low-half tables and user pages, with borrowed upper-half mappings.
+pub(crate) struct UserAddressSpace {
+    root: OwnedFrame,
+    owned: Vec<OwnedFrame>,
+}
+
+impl UserAddressSpace {
+    /// Construct on the kernel CR3, after kernel stack/heap top-level entries
+    /// are established. No active CPU uses the new root until this returns.
+    pub(crate) fn new(pages: &[UserPage<'_>]) -> Result<Self, MapError> {
+        let kernel_root = active_root();
+        let mut space = Self {
+            root: OwnedFrame::new().ok_or(MapError::OutOfFrames)?,
+            owned: Vec::new(),
+        };
+        let root = space.root_phys();
+        // SAFETY: the new root is exclusively owned. Never copy the original
+        // low-half entries: they include the full bootstrap identity window.
+        // The high half shares already established kernel subtrees, and
+        // clearing U/S at the P4 prevents their exposure to ring 3.
+        unsafe {
+            for index in 0..ENTRIES {
+                let entry = if index >= ENTRIES / 2 {
+                    table(kernel_root).add(index).read_volatile() & !USER
+                } else {
+                    0
+                };
+                table(root).add(index).write_volatile(entry);
+            }
+        }
+
+        let (image_start, image_end) = super::kernel_layout().image;
+        let text_start = (&raw const __paradox_text_start) as u64;
+        let text_end = (&raw const __paradox_text_end) as u64;
+        let writable_start = (&raw const __paradox_writable_start) as u64;
+        for address in (image_start..image_end).step_by(PAGE_SIZE as usize) {
+            let flags = if (text_start..text_end).contains(&address) {
+                PageFlags::EXECUTABLE
+            } else if address >= writable_start {
+                PageFlags::WRITABLE
+            } else {
+                PageFlags::READ_ONLY
+            };
+            let frame = PhysFrame::from_start(address).ok_or(MapError::Misaligned)?;
+            space.map_owned_leaf(address, frame, flags)?;
+        }
+
+        for page in pages {
+            // Use private lower-half slots distinct from the kernel image.
+            if !(1 << 39..1 << 47).contains(&page.address) {
+                return Err(MapError::ProtectedRange);
+            }
+            if !page.address.is_multiple_of(PAGE_SIZE) || page.contents.len() > PAGE_SIZE as usize {
+                return Err(MapError::Misaligned);
+            }
+            let frame = space.allocate_owned().ok_or(MapError::OutOfFrames)?;
+            let destination = table(frame.start()).cast::<u8>();
+            // SAFETY: this fresh frame is private and accessible by the
+            // current kernel through its physical window. No user runs yet.
+            unsafe {
+                destination.write_bytes(0, PAGE_SIZE as usize);
+                core::ptr::copy_nonoverlapping(
+                    page.contents.as_ptr(),
+                    destination,
+                    page.contents.len(),
+                );
+            }
+            let flags = if page.executable {
+                PageFlags::EXECUTABLE
+            } else {
+                PageFlags::WRITABLE
+            };
+            space.map_owned_leaf(page.address, frame, PageFlags::USER | flags)?;
+        }
+        Ok(space)
+    }
+
+    fn allocate_owned(&mut self) -> Option<PhysFrame> {
+        self.owned.try_reserve(1).ok()?;
+        let frame = OwnedFrame::new()?;
+        let physical = frame.0;
+        self.owned.push(frame);
+        Some(physical)
+    }
+
+    fn map_owned_leaf(
+        &mut self,
+        address: u64,
+        frame: PhysFrame,
+        flags: PageFlags,
+    ) -> Result<(), MapError> {
+        // SAFETY: this private, unpublished root has no concurrent writers,
+        // and only lower-half entries outside shared kernel subtrees change.
+        unsafe {
+            map_in(
+                self.root_phys(),
+                address,
+                frame,
+                flags,
+                MapMode::FailIfMapped,
+                || self.allocate_owned(),
+            )
         }
     }
-    // A not-present entry is never cached in the TLB, but invalidating keeps
-    // paging-structure caches coherent for the newly created path as well.
-    invalidate(virt);
-    Ok(())
+
+    pub(crate) fn root_phys(&self) -> u64 {
+        self.root.0.start()
+    }
+
+    pub(crate) fn translate(&self, address: u64) -> Translation {
+        if is_canonical(address) {
+            translate_from(self.root_phys(), address)
+        } else {
+            Translation::NotMapped
+        }
+    }
+}
+
+impl Drop for UserAddressSpace {
+    fn drop(&mut self) {
+        assert_ne!(self.root_phys(), active_root(), "freeing the active CR3");
+        // Fields free only private frames. CR3 switches flush their non-global
+        // translations. Shared high-half and kernel image frames stay live.
+    }
 }
 
 /// # Safety

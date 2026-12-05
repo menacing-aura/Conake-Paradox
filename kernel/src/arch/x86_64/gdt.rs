@@ -5,6 +5,8 @@ use core::mem::size_of;
 
 pub(super) const CODE_SELECTOR: u16 = 0x08;
 pub(super) const DOUBLE_FAULT_IST: u8 = 1;
+pub(super) const USER_CODE_SELECTOR: u16 = 0x2b;
+pub(super) const USER_DATA_SELECTOR: u16 = 0x33;
 const DATA_SELECTOR: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x18;
 const STACK_SIZE: usize = 16 * 1024;
@@ -55,9 +57,33 @@ static mut TSS: TaskStateSegment = TaskStateSegment {
     io_map_base: size_of::<TaskStateSegment>() as u16,
 };
 
-// Null, ring-0 long-mode code, ring-0 data, then the two-slot TSS descriptor.
+// Null, kernel code/data, two-slot TSS descriptor, then user code/data.
 // The CPU sets the TSS descriptor's busy bit during LTR, so the GDT is writable.
-static mut GDT: [u64; 5] = [0, 0x00af_9b00_0000_ffff, 0x00cf_9300_0000_ffff, 0, 0];
+static mut GDT: [u64; 7] = [
+    0,
+    0x00af_9b00_0000_ffff,
+    0x00cf_9300_0000_ffff,
+    0,
+    0,
+    0x00af_fb00_0000_ffff,
+    0x00cf_f300_0000_ffff,
+];
+
+/// Set the ring-0 entry stack for the incoming user thread. Kernel threads
+/// keep the bootstrap privilege stack as a fallback.
+///
+/// # Safety
+/// Call on the bootstrap CPU with interrupts disabled. Any supplied stack
+/// must have a 16-byte-aligned top and stay mapped through the user entry.
+pub(super) unsafe fn set_rsp0(top: Option<u64>) {
+    let top = top.unwrap_or_else(|| {
+        // SAFETY: the pointer stays within the reserved bootstrap stack.
+        unsafe { (&raw mut PRIVILEGE_STACK.0).cast::<u8>().add(STACK_SIZE) as u64 }
+    });
+    // SAFETY: the TSS RSP array starts at byte 4 and is only 4-byte aligned.
+    // This CPU is in ring 0 with IF clear and cannot consume RSP0 here.
+    unsafe { (&raw mut TSS.rsp).cast::<u64>().write_unaligned(top) };
+}
 
 /// Load once on the bootstrap CPU, with maskable interrupts disabled.
 pub(super) unsafe fn load() {
