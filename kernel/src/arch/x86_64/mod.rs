@@ -1,5 +1,6 @@
 //! x86_64 boot handoff and bootstrap CPU setup.
 
+pub mod context;
 mod gdt;
 mod interrupts;
 pub mod paging;
@@ -111,13 +112,11 @@ pub unsafe fn init_interrupts() {
     crate::serial::write_str("[paradox] interrupts initialized\n");
 }
 
-/// Enable maskable interrupts and wait for them on the bootstrap CPU.
-///
-/// # Safety
-/// The IDT and interrupt devices must be initialized on this CPU.
-pub unsafe fn idle() -> ! {
-    // STI defers delivery until after the first HLT. IRETQ resumes the loop.
-    unsafe { core::arch::asm!("sti", "2:", "hlt", "jmp 2b", options(noreturn)) };
+/// Enable maskable interrupts and halt until the next one arrives.
+/// STI's one-instruction shadow makes `sti; hlt` free of lost wakeups.
+pub fn wait_for_interrupt() {
+    // SAFETY: only enables interrupts on this CPU and halts until one is taken.
+    unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
 }
 
 /// Disable interrupts and halt the CPU forever.

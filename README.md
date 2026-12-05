@@ -4,7 +4,7 @@ Conake Paradox OS is a private, experimental operating system built from scratch
 
 It is **not a Linux distribution**. The project starts with an independent x86_64 kernel and will grow into its own userspace, graphics stack, package format, app platform, and Paradox Shell.
 
-## Current milestone — PDX-005
+## Current milestone — PDX-006
 
 - [x] Freestanding Rust kernel source
 - [x] VGA text output primitive
@@ -16,6 +16,7 @@ It is **not a Linux distribution**. The project starts with an independent x86_6
 - [x] Legacy PIC, PIT timer, and PS/2 keyboard interrupts, tested in QEMU
 - [x] Boot memory map, physical frame allocator, 4 KiB virtual map/unmap, tested in QEMU (see docs/memory.md)
 - [x] Kernel heap and Rust `alloc` support, tested in QEMU (see [heap design](docs/heap.md))
+- [x] Preemptive round-robin scheduler and kernel threads with guarded stacks, tested in QEMU (see [scheduler design](docs/scheduler.md))
 - [ ] Userspace + syscalls
 - [ ] Graphical compositor
 - [ ] Paradox Hub app store
@@ -51,7 +52,7 @@ tools/run-qemu.sh                # VGA window + COM1 on this terminal
 tools/run-qemu.sh --headless      # COM1 output in the terminal
 ```
 
-## Verify PDX-002 through PDX-005
+## Verify PDX-002 through PDX-006
 
 Run the boot, interrupt, memory, heap, and separate failure-path checks against
 both profiles.
@@ -70,14 +71,23 @@ for profile in debug release; do
     tools/test-interrupts.py
     tools/test-memory.py                 # PDX-004, at 128 MiB, 2 GiB and 5 GiB
     tools/test-heap.py
+    tools/test-scheduler.py              # PDX-006, 3 boots
     tools/build-image.sh "$profile" --fatal
     tools/test-interrupts.py --fatal
     tools/build-image.sh "$profile" --memory-fault
     tools/test-memory.py --unmapped-fault
     tools/build-image.sh "$profile" --heap-oom
     tools/test-heap.py --oom
+    tools/build-image.sh "$profile" --stack-overflow
+    tools/test-scheduler.py --stack-overflow
 done
 ```
+
+The PDX-006 scheduler test checks the exact cooperative interleaving of
+threads A, B and C, timer preemption of two threads that never yield, thread
+exit/reaping with stack frames returned, and that the kernel still idles and
+takes keyboard IRQs. The stack-overflow image drives a thread into its guard
+page and expects a reported double fault and halt.
 
 The heap test checks the backing mappings, `Box`, `Vec`, `String`, freed
 block reuse, data integrity under allocation stress, and recovery from a

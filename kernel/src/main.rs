@@ -8,6 +8,7 @@ mod boot;
 mod heap;
 mod keyboard;
 mod memory;
+mod sched;
 mod serial;
 mod sync;
 mod vga;
@@ -64,9 +65,21 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "test-heap-oom")]
     heap::selftest::trigger_oom();
 
+    // The bootstrap context becomes the idle thread. Test threads start
+    // running on the first timer tick after interrupts are enabled.
+    sched::init();
+    spawn_or_panic("sched-test", sched::selftest::run);
+    #[cfg(feature = "test-stack-overflow")]
+    spawn_or_panic("overflow", sched::selftest::overflow);
+
     serial::write_str("[paradox] idle: interrupts enabled\n");
-    // SAFETY: the IDT and interrupt devices are now initialized.
-    unsafe { arch::x86_64::idle() }
+    sched::run_idle()
+}
+
+fn spawn_or_panic(name: &'static str, entry: sched::ThreadEntry) {
+    if let Err(error) = sched::spawn(name, entry, 0) {
+        panic!("spawn {name} failed: {error:?}");
+    }
 }
 
 /// "Memory: N MiB usable" without a heap.

@@ -2,13 +2,15 @@
 # Build the Paradox kernel and wrap it in a BIOS-bootable ISO (GRUB as the
 # temporary Multiboot2 loader). Output: target/paradox.iso
 #
-# Usage: tools/build-image.sh [debug|release] [--fatal|--memory-fault|--heap-oom]
+# Usage: tools/build-image.sh [debug|release] [--fatal|--memory-fault|--heap-oom|--stack-overflow]
 # The default profile is debug.
 # --fatal builds target/paradox-fatal.iso with the intentional #GP enabled.
 # --memory-fault builds target/paradox-memory-fault.iso, which reads the
 # unmapped PDX-004 scratch page after the memory self-test (expects #PF).
 # --heap-oom builds target/paradox-heap-oom.iso with an infallible allocation
 # that exceeds the entire heap (expects a kernel panic followed by halt).
+# --stack-overflow builds target/paradox-stack-overflow.iso, whose only thread
+# recurses into its kernel-stack guard page (expects #DF on the IST1 stack).
 #
 # Needs: cargo (toolchain from rust-toolchain.toml), grub-mkrescue,
 # grub-file, xorriso, and GRUB's i386-pc modules. On x86 hosts the modules
@@ -21,7 +23,7 @@ PROFILE="${1:-debug}"
 GRUB_PC_DIR="${GRUB_PC_DIR:-/usr/lib/grub/i386-pc}"
 ISO="target/paradox.iso"
 CARGO_ARGS=()
-USAGE="usage: tools/build-image.sh [debug|release] [--fatal|--memory-fault|--heap-oom]"
+USAGE="usage: tools/build-image.sh [debug|release] [--fatal|--memory-fault|--heap-oom|--stack-overflow]"
 
 case "$PROFILE" in
     debug) ;;
@@ -38,6 +40,9 @@ elif [[ "${2:-}" == "--memory-fault" && $# -eq 2 ]]; then
 elif [[ "${2:-}" == "--heap-oom" && $# -eq 2 ]]; then
     ISO="target/paradox-heap-oom.iso"
     CARGO_ARGS+=(--features test-heap-oom)
+elif [[ "${2:-}" == "--stack-overflow" && $# -eq 2 ]]; then
+    ISO="target/paradox-stack-overflow.iso"
+    CARGO_ARGS+=(--features test-stack-overflow)
 elif [[ $# -gt 1 ]]; then
     echo "$USAGE" >&2
     exit 2

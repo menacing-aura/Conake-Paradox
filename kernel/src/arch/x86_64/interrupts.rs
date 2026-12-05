@@ -138,6 +138,8 @@ extern "C" fn dispatch(frame: &InterruptFrame) {
             if alive {
                 serial::write_str("[paradox] timer alive\n");
             }
+            // May switch threads; the interrupted thread resumes here later.
+            crate::sched::timer_tick();
         }
         pic::KEYBOARD_VECTOR => {
             let scancode = ps2::read_scancode();

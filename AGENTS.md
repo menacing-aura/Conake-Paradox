@@ -27,8 +27,9 @@ The long-term target is an independent Paradox kernel, Paradox userspace, Parado
 
 ## Current state
 
-Current kernel version is **v0.0.1**. PDX-004 is integrated, and the PDX-005
-heap branch awaits project review.
+Current kernel version is **v0.0.1**. PDX-005 is integrated in
+`dev/paradox-kernel-current`, and the PDX-006 scheduler branch awaits project
+review.
 
 The repository currently contains:
 
@@ -40,7 +41,9 @@ The repository currently contains:
 - BIOS GRUB/Multiboot2 boot image, COM1 logging, and VGA text output.
 - Kernel GDT/TSS, IDT, legacy PIC/PIT, and PS/2 keyboard IRQs.
 - Physical frame allocation and 4 KiB virtual memory mappings.
-- A fixed kernel heap with Rust `alloc` support on the PDX-005 branch.
+- A fixed kernel heap with Rust `alloc` support.
+- A preemptive round-robin scheduler with kernel threads on guarded stacks
+  (PDX-006 branch).
 - A custom linker script.
 - Rust bare-metal target configuration for `x86_64-unknown-none`.
 
@@ -141,6 +144,23 @@ Acceptance gate:
 - deallocation/reuse behavior is demonstrated
 - out-of-memory behavior fails safely
 - no `std` dependency is introduced
+
+#### PDX-006 — Scheduler + kernel threads
+- **Owner:** Hark (assigned by the project owner/manager, 2026-12-04)
+- **Status:** DONE (tested in QEMU), AWAITING MANAGER REVIEW — see PDX-006 handoff below
+- **Branch:** `agent/hark/pdx-006-scheduler`
+- **Base:** `dev/paradox-kernel-current` @ `8545b98ad7295a8cf1094f26691deacd1d1e7c06`
+
+Goal:
+- kernel threads, each with its own kernel stack
+- timer-driven preemptive scheduling and context switches
+- visible proof of interleaved threads on COM1
+
+Acceptance gate:
+- PDX-002 through PDX-005 tests still pass in debug and release
+- threads interleave deterministically and a never-yielding thread is preempted
+- thread exit reclaims its stack
+- no userspace, syscalls, or process isolation (PDX-007)
 
 ### Critic review backlog — Grok review notes
 
@@ -560,6 +580,7 @@ The project manager will review the actual branch before marking the next task R
 │       │   └── x86_64/
 │       │       ├── boot.s   # Multiboot2 header + 32->64-bit trampoline
 │       │       ├── gdt.rs
+│       │       ├── context.rs # thread context switch + trampoline (PDX-006)
 │       │       ├── interrupts.rs
 │       │       ├── interrupts.s
 │       │       ├── mod.rs
@@ -582,19 +603,25 @@ The project manager will review the actual branch before marking the next task R
 │       │   ├── mod.rs         # init, physical window, public API
 │       │   ├── selftest.rs    # deterministic boot memory checks
 │       │   └── vm.rs          # arch-neutral map/unmap/translate
+│       ├── sched/
+│       │   ├── mod.rs         # round-robin scheduler, thread API (PDX-006)
+│       │   ├── selftest.rs    # boot scheduler checks, stack-overflow test
+│       │   └── stack.rs       # guarded kernel stacks
 │       ├── serial.rs
 │       ├── sync.rs            # interrupt-safe spin lock
 │       └── vga.rs
 ├── docs/
 │   ├── heap.md                # PDX-005 heap design, bounds, and tests
-│   └── memory.md              # PDX-004 design, migration plan, assumptions
+│   ├── memory.md              # PDX-004 design, migration plan, assumptions
+│   └── scheduler.md           # PDX-006 threads, scheduling, process-model notes
 ├── tools/
 │   ├── build-image.sh
 │   ├── run-qemu.sh
 │   ├── test-boot.sh
 │   ├── test-heap.py
 │   ├── test-interrupts.py
-│   └── test-memory.py
+│   ├── test-memory.py
+│   └── test-scheduler.py
 ├── .gitignore
 ├── AGENTS.md
 ├── Cargo.lock
