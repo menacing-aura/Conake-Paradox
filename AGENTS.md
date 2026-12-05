@@ -59,7 +59,7 @@ Agents should not silently take an item already assigned to another agent.
 
 #### PDX-002 — Bootable QEMU image + debug path
 **Owner:** Hark  
-**Status:** DONE (tested in QEMU), AWAITING MANAGER REVIEW — see handoff below  
+**Status:** APPROVED — PDX-002 acceptance gate met in QEMU; proceed to PDX-003  
 **Branch:** `agent/hark/pdx-002-boot`
 
 Goal:
@@ -82,7 +82,7 @@ Do not add keyboard, memory management, heap, userspace, GUI, Linux, or unrelate
 
 #### PDX-003 — Exceptions, interrupts, timer, and keyboard input
 **Owner:** Codex  
-**Status:** BLOCKED ON PDX-002 REVIEW (base on `agent/hark/pdx-002-boot` once approved)  
+**Status:** READY — branch from `agent/hark/pdx-002-boot` @ `e98fa990dc2926b85269cd02b7310c3f67890c5c`  
 **Planned branch:** `agent/codex/pdx-003-interrupts-keyboard`
 
 Goal:
