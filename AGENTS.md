@@ -533,6 +533,102 @@ Recommended next step:
   Manager review of the heap branch and its QEMU evidence.
 ```
 
+```text
+Milestone: PDX-006 — Scheduler + kernel threads
+Branch: agent/hark/pdx-006-scheduler (from dev/paradox-kernel-current @ 8545b98)
+Head commit: code 97c3606; this handoff is the commit after it.
+  Use `git rev-parse origin/agent/hark/pdx-006-scheduler` for the tip.
+Integration base check: before branching, dev/paradox-kernel-current @ 8545b98
+  (PDX-005 approved tip, already fast-forwarded on the remote) passed the full
+  PDX-002..005 regression in debug and release in the Hark sandbox.
+Implemented:
+  - arch/x86_64/context.rs: context switch (RFLAGS + RBX, RBP, R12-R15),
+    new-thread trampoline and initial stack frame.
+  - sched/mod.rs: thread table (max 32), states Ready/Running/Sleeping/Exited,
+    round-robin, 2-tick quantum, preemption from the PIT IRQ after EOI,
+    spawn/yield_now/sleep_ticks/join/exit/reap, bootstrap context = idle thread.
+  - sched/stack.rs: kernel stacks at 0xffff_e000_0000_0000, 32 KiB slots:
+    16 KiB RW/NX/supervisor stack + 16 KiB unmapped guard; freed on reap.
+  - sched/selftest.rs + tools/test-scheduler.py; feature test-stack-overflow,
+    build-image.sh --stack-overflow.
+  - docs/scheduler.md: design, locking rules, intended process model for PDX-007.
+Design notes:
+  - Preempted threads resume inside the timer IRQ path and IRETQ; the IRQ stub
+    already saves caller-saved registers on the thread's own stack.
+  - One IrqLock for scheduler state; switches happen with IF=0 and the lock
+    released. Thread lines use sched::print_line so output is never split.
+  - No FP/SIMD state saved (soft-float target). TSS RSP0 untouched (ring 0 only).
+Build commands:
+  cargo fmt --all -- --check
+  cargo build && cargo build --release
+  cargo clippy -- -D warnings && cargo clippy --all-features -- -D warnings
+  cargo clippy --release -- -D warnings && cargo clippy --release --all-features -- -D warnings
+Test commands:
+  for profile in debug release; do
+      tools/build-image.sh "$profile"
+      tools/test-boot.sh
+      tools/test-interrupts.py
+      tools/test-memory.py
+      tools/test-heap.py
+      tools/test-scheduler.py              # 3 boots
+      tools/build-image.sh "$profile" --fatal
+      tools/test-interrupts.py --fatal
+      tools/build-image.sh "$profile" --memory-fault
+      tools/test-memory.py --unmapped-fault
+      tools/build-image.sh "$profile" --heap-oom
+      tools/test-heap.py --oom
+      tools/build-image.sh "$profile" --stack-overflow
+      tools/test-scheduler.py --stack-overflow
+  done
+Observed results (Hark sandbox, Debian 13 arm64 host, 2026-12-04):
+  Rust 1.100.1 stable; QEMU 10.0.13 (TCG, -machine pc); GRUB 2.12-9+deb13u4.
+  fmt clean; debug and release builds 0 warnings; all four clippy runs clean.
+  Debug and release, all PASS: PDX-002 boot; PDX-003 interrupts/keyboard and
+  fatal #GP; PDX-004 memory (128 MiB, 2 GiB, 5 GiB) and unmapped #PF; PDX-005
+  heap and heap OOM; PDX-006 scheduler (3 boots each) and stack-overflow guard.
+  Scheduler test also passed 5 consecutive debug boots during development.
+  COM1 (debug):
+    [paradox] scheduler initialized (round-robin, quantum=2 ticks, 16 KiB stacks + 16 KiB guard)
+    [paradox] idle: interrupts enabled
+    [paradox] scheduler test: running as thread 1 (sched-test), yield_now: PASS
+    [paradox] scheduler test: stack layout: 16 KiB RW/NX/supervisor + 16 KiB unmapped guard: PASS
+    [thread A] tick 1
+    [thread B] tick 1
+    [thread C] tick 1
+    [thread A] tick 2
+    [thread B] tick 2
+    [thread C] tick 2
+    [thread A] tick 3
+    [thread B] tick 3
+    [thread C] tick 3
+    [paradox] scheduler test: cooperative interleave: 3 threads x 3 ticks done
+    [paradox] scheduler test: preemption: D switched in 6 times, preempted 5; E switched in 6 times, preempted 5: PASS
+    [paradox] scheduler test: lifecycle: 5 threads exited and reaped, stack frames returned (32087 free): PASS
+    [paradox] scheduler test: PASS
+  Stack overflow: "fatal exception: double fault vector=8 error=0x0 rip=0x11b707"
+  (debug), then "fatal exception: halted", HLT with IF=0.
+Known limitations:
+  Single CPU; PIT-only preemption at ~100 Hz; no priorities, wait queues or
+  mutexes (join polls each tick); fixed 32 threads / 64 stacks / 16 KiB stacks;
+  print_line keeps IF=0 while a line is written at 38400 baud; threads cannot
+  be killed externally; stack-region page tables retained after reap.
+Hardware assumptions:
+  BIOS QEMU pc only; legacy 8259 + PIT timer; one CPU; no FPU state.
+  Not tested on real hardware.
+Files changed:
+  kernel/Cargo.toml, kernel/src/main.rs,
+  kernel/src/arch/x86_64/{context.rs (new),interrupts.rs,mod.rs},
+  kernel/src/sched/{mod.rs,selftest.rs,stack.rs} (new),
+  tools/build-image.sh, tools/test-scheduler.py (new), docs/scheduler.md (new),
+  README.md, AGENTS.md
+Recommended next step:
+  Manager review of agent/hark/pdx-006-scheduler. If approved, integrate into
+  dev/paradox-kernel-current. PDX-007 (processes + syscalls) should first do
+  the PDX-004 address-space migration phase 1 (remove the RWX identity alias
+  for user address spaces), set TSS RSP0 per thread, and fix the syscall ABI
+  in a design note before code (see docs/scheduler.md).
+```
+
 ### Coordination rules
 
 1. Work from the latest verified predecessor milestone.
