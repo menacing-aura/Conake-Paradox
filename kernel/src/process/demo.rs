@@ -152,13 +152,13 @@ fn fault_code(kind: u8) -> Vec<u8> {
         }
         b'X' => {
             code.extend_from_slice(&[0x48, 0xb8]);
-            code.extend_from_slice(&0x8000_0010_00u64.to_le_bytes());
+            code.extend_from_slice(&0x0080_0000_1000_u64.to_le_bytes());
             code.extend_from_slice(&[0xff, 0xe0]);
         }
         b'W' => {
             mov_rax_32(&mut code, 1);
             code.extend_from_slice(&[0x48, 0xa3]);
-            code.extend_from_slice(&0x8000_0000_00u64.to_le_bytes());
+            code.extend_from_slice(&0x0080_0000_0000_u64.to_le_bytes());
         }
         b'U' => code.extend_from_slice(&[0x0f, 0x0b]),
         b'F' => code.push(0xf4),
@@ -193,7 +193,7 @@ pub fn run() {
     drop(b);
 
     #[cfg(feature = "test-user-fault")]
-    for kind in [b'S', b'L', b'X', b'W', b'U', b'F'] {
+    for kind in *b"SLXWUF" {
         let name = match kind {
             b'S' => "S",
             b'L' => "L",

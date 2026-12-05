@@ -252,10 +252,7 @@ fn schedule(preempted: bool) {
             .map_or(crate::arch::x86_64::paging::kernel_root_phys(), |process| {
                 process.root()
             });
-        let next_rsp0 = incoming
-            ._stack
-            .as_ref()
-            .map_or(None, |stack| Some(stack.top()));
+        let next_rsp0 = incoming._stack.as_ref().map(|stack| stack.top());
         let save: *mut u64 = match scheduler.threads[current].as_mut() {
             Some(outgoing) => &mut outgoing.saved_rsp,
             None => panic!("current thread slot is empty"),
