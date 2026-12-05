@@ -205,8 +205,9 @@ BIOS/CSM boot through GRUB2 Multiboot2; VGA text mode at 0xB8000; legacy
 8259 PIC and 8254 PIT; i8042 PS/2 keyboard (or USB legacy emulation);
 COM1 at 0x3F8 (optional); NX and CR0.WP available; firmware memory map with
 usable RAM below 4 GiB for the frame allocator on PDX-008H/HH (PDX-008M
-allocates RAM above 4 GiB too, programs IA32_PAT and uses 1 GiB pages when
-CPUID reports them); single CPU (APs stay parked by firmware); no
+allocates RAM above 4 GiB too, programs IA32_PAT with CR0.CD/WBINVD, and
+reads the I/O APIC version register at 0xFEC00000 through the MMIO API);
+single CPU (APs stay parked by firmware); no
 ACPI, APIC, HPET, PCI, USB or storage drivers.
 
 ## PDX-008M memory smoke (only after PDX-008M passes manager review)
@@ -218,8 +219,11 @@ i5-2520M (8 GiB, so RAM above 4 GiB exists) the extra things to record:
   pat=true, 1g-pages as reported) and `memory: zones: ... Normal N KiB`
   (Normal must be non-zero with 8 GiB installed).
 - That checkpoint 5 (address space) passes: the PDX-008M self-test (PAT,
-  >4 GiB frame, zones, contiguous, MMIO map of the IOAPIC page without access,
+  >4 GiB frame, zones, contiguous, MMIO read of the IOAPIC version register,
   audit, torture) runs right before it; a failure shows the red panic rows.
+- COM1/photo of the `memory modern: MMIO:` line (IOAPIC version and
+  redirection entries as the laptop reports them) and the `AP trampoline`
+  line.
 - `mem` lines 2-3 (discovered/managed/highest/MAXPHYADDR, free per zone).
 - `utest attack` (17 lines), `utest spawnloop 20`, `reboot`, `shutdown`.
 

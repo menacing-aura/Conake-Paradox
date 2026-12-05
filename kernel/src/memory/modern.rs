@@ -7,7 +7,7 @@
 
 use core::fmt::Write;
 
-use super::frame::{ContiguousError, PhysFrame, Zone, DMA32_LIMIT, FRAME_SIZE};
+use super::frame::{ContiguousError, ContiguousRequest, PhysFrame, Zone, DMA32_LIMIT, FRAME_SIZE};
 use super::kspace::{self, DIRECT_MAP_BASE, VGA_WINDOW};
 use super::mmio::{self, MmioError};
 use super::vm::{self, MapError, MapMode, MemoryType, PageFlags, PageSize, Translation};
@@ -39,8 +39,10 @@ pub fn run() {
     check_contiguous();
     check_table_reclaim();
     check_mmio();
+    check_dma_contract();
     check_audit();
     check_holes();
+    check_platform_reservations();
     super::torture::run();
     let stats = frame_stats();
     report(format_args!(
@@ -51,6 +53,22 @@ pub fn run() {
         .lock()
         .check_consistency()
         .unwrap_or_else(|problem| panic!("memory modern test failed: allocator: {problem}"));
+    check!(crate::sync::held_levels() == 0, "memory locks still held");
+    {
+        use crate::sync::{would_violate, LockLevel};
+        let frames = FRAMES.lock();
+        check!(
+            would_violate(LockLevel::PageTables)
+                && would_violate(LockLevel::MemTypes)
+                && would_violate(LockLevel::Frames),
+            "holding Frames does not forbid outer locks"
+        );
+        drop(frames);
+        check!(!would_violate(LockLevel::MmioWindow), "order not released");
+    }
+    report(format_args!(
+        "lock order MmioWindow -> MemTypes -> PageTables -> Frames checked on every acquisition; holding Frames forbids PageTables/MemTypes/Frames; no violation, none held: PASS"
+    ));
     crate::serial::write_str("[paradox] memory modern: PASS\n");
 }
 
@@ -129,10 +147,10 @@ fn check_pat() {
             paging::pat_msr()
         );
     }
-    // Encoding table, both leaf sizes.
+    // Encoding table: the PAT index bit is bit 7 in a 4 KiB PTE and bit 12
+    // in a 2 MiB entry (bit 7 there is PS).
     let expect = [
         (MemoryType::WriteBack, 0u64, 0u64),
-        (MemoryType::WriteThrough, 1 << 3, 1 << 3),
         (MemoryType::Uncached, 3 << 3, 3 << 3),
         (
             MemoryType::WriteCombining,
@@ -141,28 +159,43 @@ fn check_pat() {
         ),
     ];
     for (kind, small, large) in expect {
-        if kind == MemoryType::WriteCombining && !caps.pat {
-            check!(
-                paging::encode_type_for_test(kind, PageSize::Size4K)
-                    == Err(MapError::MemoryTypeUnsupported),
-                "WC without PAT"
-            );
-            continue;
-        }
-        let bits4 = paging::encode_type_for_test(kind, PageSize::Size4K).expect("encode");
-        let bits2 = paging::encode_type_for_test(kind, PageSize::Size2M).expect("encode");
+        let bits4 = paging::encode_type_for_test(kind, PageSize::Size4K, true);
+        let bits2 = paging::encode_type_for_test(kind, PageSize::Size2M, true);
         check!(
             bits4 == small && bits2 == large,
             "{} encodes {bits4:#x}/{bits2:#x}",
             kind.name()
         );
         check!(
-            paging::decode_type_for_test(bits4, PageSize::Size4K) == kind
-                && paging::decode_type_for_test(bits2, PageSize::Size2M) == kind,
-            "{} does not round-trip",
+            bits2 & (1 << 7) == 0,
+            "{}: 2 MiB encoding sets PS-bit 7",
             kind.name()
         );
+        if caps.pat {
+            check!(
+                paging::decode_type_for_test(bits4, PageSize::Size4K) == kind
+                    && paging::decode_type_for_test(bits2, PageSize::Size2M) == kind,
+                "{} does not round-trip",
+                kind.name()
+            );
+        }
     }
+    // Without PAT, WC falls back to UC (PCD|PWT), never to a cached type.
+    check!(
+        paging::encode_type_for_test(MemoryType::WriteCombining, PageSize::Size4K, false) == 3 << 3
+            && paging::encode_type_for_test(MemoryType::WriteCombining, PageSize::Size2M, false)
+                == 3 << 3,
+        "WC fallback without PAT"
+    );
+    check!(
+        paging::effective_type(MemoryType::WriteCombining)
+            == if caps.pat {
+                MemoryType::WriteCombining
+            } else {
+                MemoryType::Uncached
+            },
+        "effective WC type"
+    );
     // Live mappings: RAM WB, kernel image WB, VGA UC.
     let type_of = |virt: u64| match vm::translate(virt) {
         Translation::Mapped { flags, .. } => Some(flags.memory_type()),
@@ -183,7 +216,7 @@ fn check_pat() {
         "VGA not UC"
     );
     report(format_args!(
-        "PAT: IA32_PAT={:#018x} (0 WB,1 WT,2 UC-,3 UC,4 WB,5 WC,6 UC-,7 UC); WB/WT/UC/WC encode and decode for 4 KiB and 2 MiB leaves; direct map + kernel WB, VGA UC: PASS",
+        "PAT: IA32_PAT={:#018x} (WB at index 0, UC at 3, WC at 5; WT not exposed); WB/UC/WC: 4 KiB PAT bit 7, 2 MiB PAT bit 12 (PS untouched), round-trip; WC->UC fallback without PAT; direct map + kernel WB, VGA UC: PASS",
         paging::pat_msr()
     ));
 }
@@ -263,6 +296,7 @@ fn check_zones() {
             slot.start()
         );
     }
+    // A future AP bootstrap PML4 must be placeable below 4 GiB.
     let below = super::allocate_below(DMA32_LIMIT).expect("below 4 GiB");
     check!(
         below.end() <= DMA32_LIMIT,
@@ -277,13 +311,38 @@ fn check_zones() {
     for frame in frames.iter().chain([&below]) {
         check!(super::free_frame(*frame).is_ok(), "free zone frame");
     }
+    // DMA32 preservation: while Normal RAM is free, generic allocations
+    // never touch DMA32 or DMA.
+    let mut generic = [PhysFrame::from_start(0).expect("0"); 256];
+    let preserved = if before.zone_free[Zone::Normal as usize] >= generic.len() {
+        for slot in generic.iter_mut() {
+            *slot = super::allocate_frame().expect("generic frame");
+            check!(
+                slot.start() >= DMA32_LIMIT,
+                "generic frame {:#x} below 4 GiB",
+                slot.start()
+            );
+        }
+        let during = frame_stats();
+        check!(
+            during.zone_free[Zone::Dma32 as usize] == before.zone_free[Zone::Dma32 as usize]
+                && during.zone_free[Zone::Dma as usize] == before.zone_free[Zone::Dma as usize],
+            "generic allocations consumed DMA32/DMA"
+        );
+        for frame in &generic {
+            check!(super::free_frame(*frame).is_ok(), "free generic frame");
+        }
+        "256 generic frames all above 4 GiB, DMA32/DMA untouched"
+    } else {
+        "no Normal zone here, DMA32 preservation checked synthetically"
+    };
     let after = frame_stats();
     check!(
         after.zone_free == before.zone_free,
         "zone counts not restored"
     );
     report(format_args!(
-        "zones: DMA {} KiB, DMA32 {} KiB, Normal {} KiB total; 32 DMA32 + 1 below-4 GiB frames under 0x100000000, Normal untouched, frees return to their zones: PASS",
+        "zones: DMA {} KiB, DMA32 {} KiB, Normal {} KiB total; 32 DMA32 + 1 below-4 GiB (bootstrap PML4) frames under 0x100000000, Normal untouched; {preserved}; frees return to their zones: PASS",
         before.zone_total[Zone::Dma as usize] as u64 * 4,
         before.zone_total[Zone::Dma32 as usize] as u64 * 4,
         before.zone_total[Zone::Normal as usize] as u64 * 4
@@ -292,69 +351,90 @@ fn check_zones() {
 
 fn check_contiguous() {
     let before = frame_stats().free;
-    let one = super::allocate_contiguous(1, FRAME_SIZE, u64::MAX).expect("1 frame");
-    let many = super::allocate_contiguous(16, 64 << 10, u64::MAX).expect("16 frames");
-    check!(many.start.is_multiple_of(64 << 10), "alignment");
-    let dma = super::allocate_contiguous(512, 2 << 20, DMA32_LIMIT).expect("2 MiB DMA32");
-    check!(
-        dma.end() <= DMA32_LIMIT && dma.start.is_multiple_of(2 << 20),
-        "DMA32 2 MiB run {:#x}",
-        dma.start
-    );
+    let (one_start, many_start, dma_start);
     {
-        let frames = FRAMES.lock();
-        for range in [one, many, dma] {
-            for i in 0..range.frames {
-                let frame = PhysFrame::from_start(range.start + i * FRAME_SIZE).expect("aligned");
-                check!(
-                    frames.is_allocatable(frame) && !frames.is_free_frame(frame),
-                    "contiguous frame {:#x} not an allocated pool frame",
-                    frame.start()
-                );
+        let one = super::allocate_contiguous(ContiguousRequest::new(1)).expect("1 frame");
+        let many = super::allocate_contiguous(ContiguousRequest::new(16).align(64 << 10))
+            .expect("16 frames");
+        check!(many.start().is_multiple_of(64 << 10), "alignment");
+        let dma = super::allocate_contiguous(
+            ContiguousRequest::new(512)
+                .align(2 << 20)
+                .below(DMA32_LIMIT),
+        )
+        .expect("2 MiB DMA32");
+        check!(
+            dma.end() <= DMA32_LIMIT && dma.start().is_multiple_of(2 << 20),
+            "DMA32 2 MiB run {:#x}",
+            dma.start()
+        );
+        let fenced = super::allocate_contiguous(ContiguousRequest::new(16).no_cross(64 << 10))
+            .expect("no-cross");
+        check!(
+            fenced.start() / (64 << 10) == (fenced.end() - 1) / (64 << 10),
+            "no-cross run crosses a 64 KiB boundary"
+        );
+        {
+            let frames = FRAMES.lock();
+            for run in [&one, &many, &dma, &fenced] {
+                for i in 0..run.frames() {
+                    let frame =
+                        PhysFrame::from_start(run.start() + i * FRAME_SIZE).expect("aligned");
+                    check!(
+                        frames.is_allocatable(frame) && !frames.is_free_frame(frame),
+                        "contiguous frame {:#x} not an allocated pool frame",
+                        frame.start()
+                    );
+                }
             }
         }
+        let used = frame_stats().free;
+        for (request, what) in [
+            (ContiguousRequest::new(1 << 40), "impossible count"),
+            (ContiguousRequest::new(4).align(3 << 12), "bad alignment"),
+            (
+                ContiguousRequest::new(64).no_cross(64 << 10),
+                "run larger than boundary",
+            ),
+        ] {
+            check!(
+                super::allocate_contiguous(request).is_err(),
+                "{what} accepted"
+            );
+        }
+        check!(
+            frame_stats().free == used,
+            "failed requests allocated frames"
+        );
+        (one_start, many_start, dma_start) = (one.start(), many.start(), dma.start());
+        // Owned runs free themselves here (Drop); no partial or double free
+        // is expressible.
     }
-    let used = frame_stats().free;
     check!(
-        super::allocate_contiguous(1 << 40, FRAME_SIZE, u64::MAX) == Err(ContiguousError::BadCount)
-            || super::allocate_contiguous(1 << 40, FRAME_SIZE, u64::MAX)
-                == Err(ContiguousError::NoSpace),
-        "impossible request"
+        frame_stats().free == before,
+        "dropping owned runs leaked frames"
     );
+    let one = super::allocate_contiguous(ContiguousRequest::new(1)).expect("reuse 1");
+    let many =
+        super::allocate_contiguous(ContiguousRequest::new(16).align(64 << 10)).expect("reuse 16");
     check!(
-        super::allocate_contiguous(4, 3 << 12, u64::MAX) == Err(ContiguousError::BadAlignment),
-        "bad alignment"
-    );
-    check!(
-        frame_stats().free == used,
-        "failed requests allocated frames"
-    );
-    for range in [one, many, dma] {
-        check!(super::free_contiguous(range).is_ok(), "free run");
-    }
-    // Same requests again: deterministic placement gives the same ranges.
-    let one_again = super::allocate_contiguous(1, FRAME_SIZE, u64::MAX).expect("reuse 1");
-    let reuse = super::allocate_contiguous(16, 64 << 10, u64::MAX).expect("reuse 16");
-    check!(
-        one_again == one && reuse == many,
+        one.start() == one_start && many.start() == many_start,
         "reuse gave {:#x}/{:#x}",
-        one_again.start,
-        reuse.start
+        one.start(),
+        many.start()
     );
-    check!(
-        super::free_contiguous(reuse).is_ok() && super::free_contiguous(one_again).is_ok(),
-        "free reuse"
-    );
+    drop((one, many));
     check!(frame_stats().free == before, "contiguous leaked frames");
+    let _ = ContiguousError::NoSpace;
     report(format_args!(
-        "contiguous: 1 frame {:#x}, 16 frames @64 KiB {:#x}, 512 frames @2 MiB below 4 GiB {:#x}; impossible and misaligned requests rejected; free + reuse: PASS",
-        one.start, many.start, dma.start
+        "contiguous: owned ContiguousFrames (RAII, not Copy): 1 frame {one_start:#x}, 16 frames @64 KiB {many_start:#x}, 512 frames @2 MiB below 4 GiB {dma_start:#x}, 16 frames no-cross 64 KiB; invalid requests rejected without allocation; drop frees all; deterministic reuse: PASS"
     ));
 }
 
 fn check_table_reclaim() {
     let before = frame_stats().free;
     let reclaimed_before = paging::tables_reclaimed();
+    let after_flush_before = arch::tlb::frames_freed_after_flush();
     let root = paging::kernel_root_phys();
     let tables_before = paging::count_tables(root, 384..385);
     const ROUNDS: u64 = 64;
@@ -367,6 +447,7 @@ fn check_table_reclaim() {
         check!(super::free_frame(frame).is_ok(), "free");
     }
     let reclaimed = paging::tables_reclaimed() - reclaimed_before;
+    let after_flush = arch::tlb::frames_freed_after_flush() - after_flush_before;
     check!(
         frame_stats().free == before,
         "page-table frames leaked: {} free before, {} after",
@@ -374,36 +455,52 @@ fn check_table_reclaim() {
         frame_stats().free
     );
     check!(reclaimed == 2 * ROUNDS, "reclaimed {reclaimed} tables");
+    check!(
+        after_flush == reclaimed,
+        "{after_flush} of {reclaimed} tables freed after their invalidation"
+    );
     let tables_after = paging::count_tables(root, 384..385);
     check!(
         tables_after == tables_before,
         "slot 384 has {tables_after} tables, {tables_before} before"
     );
     report(format_args!(
-        "page tables: {ROUNDS} map/unmap rounds in fresh GiBs, {reclaimed} emptied P2/P1 tables reclaimed, free frames back to baseline ({before}), slot 384 table count unchanged ({tables_before}); P3 tables shared with process roots kept: PASS"
+        "page tables: {ROUNDS} map/unmap rounds in fresh GiBs, {reclaimed} emptied P2/P1 tables unlinked -> INVLPG -> freed ({after_flush} freed strictly after invalidation, via tlb::Gather), free frames back to baseline ({before}), slot 384 table count unchanged ({tables_before}); shared P3 tables pinned: PASS"
     ));
 }
 
 fn check_mmio() {
     let before = frame_stats().free;
-    // The local I/O APIC page: MMIO on every PC. Mapped, never accessed.
-    let ioapic = mmio::map_mmio(0xfec0_0010, 0x20, MemoryType::Uncached).expect("map IOAPIC");
-    check!(ioapic.virt() & 0xfff == 0x10, "offset kept");
+    let reservations = super::memtype::live();
+    let qemu = arch::platform::detect() == arch::platform::Platform::Qemu;
+    // The I/O APIC (MMIO on every PC). Register access through the volatile
+    // helpers: select the version register (IOREGSEL=1), read IOWIN.
+    let ioapic = mmio::map_mmio(0xfec0_0000, 0x20, MemoryType::Uncached).expect("map IOAPIC");
     check!(
-        ioapic.phys() == 0xfec0_0010
+        ioapic.phys() == 0xfec0_0000
             && ioapic.len() == 0x20
+            && ioapic.offset() == 0
             && ioapic.memory_type() == MemoryType::Uncached,
         "mapping metadata"
     );
-    let (start, end) = ioapic.span();
+    ioapic.write_u32(0, 1).expect("IOREGSEL");
+    let version = ioapic.read_u32(0x10).expect("IOWIN");
+    let entries = (version >> 16) & 0xff;
+    if qemu {
+        check!(entries == 23, "QEMU IOAPIC version {version:#x}");
+    }
     check!(
-        (mmio::MMIO_BASE..mmio::MMIO_BASE + mmio::MMIO_SIZE).contains(&start)
-            && end - start == FRAME_SIZE,
-        "span"
+        ioapic.read_u32(0x1a) == Err(MmioError::Misaligned),
+        "misaligned access"
     );
+    check!(
+        ioapic.read_u32(0x20) == Err(MmioError::OutOfBounds),
+        "out-of-bounds access"
+    );
+    check!(ioapic.read_u64(0x1c).is_err(), "access past the end");
     match vm::translate(ioapic.virt()) {
         Translation::Mapped { phys, flags, .. } => {
-            check!(phys == 0xfec0_0010, "MMIO phys {phys:#x}");
+            check!(phys == 0xfec0_0000, "MMIO phys {phys:#x}");
             check!(
                 flags.contains(PageFlags::WRITABLE)
                     && !flags.contains(PageFlags::EXECUTABLE)
@@ -414,26 +511,65 @@ fn check_mmio() {
         }
         Translation::NotMapped => panic!("memory modern test failed: MMIO not mapped"),
     }
-    let caps = arch::cpu::caps();
-    let wc_kind = if caps.pat {
-        MemoryType::WriteCombining
-    } else {
-        MemoryType::WriteThrough
-    };
-    let wc = mmio::map_mmio(0xfec0_1000, 3 * FRAME_SIZE, wc_kind).expect("WC MMIO");
+    // Memory-type registry: a WC mapping of the same page conflicts; a
+    // second UC mapping of the same range is allowed (refcounted).
     check!(
-        matches!(vm::translate(wc.virt() + 2 * FRAME_SIZE), Translation::Mapped { flags, .. } if flags.memory_type() == wc_kind),
-        "WC/WT mapping type"
+        mmio::map_mmio(0xfec0_0000, 0x1000, MemoryType::WriteCombining).err()
+            == Some(MmioError::TypeConflict(MemoryType::Uncached))
+            || !arch::cpu::caps().pat,
+        "conflicting WC alias of a UC page accepted"
     );
-    check!(wc.span().0 >= end, "second mapping overlaps the first");
+    let twin = mmio::map_mmio(0xfec0_0000, 0x20, MemoryType::Uncached).expect("same-type twin");
+    // Unaligned request crossing a page boundary: two pages, offset kept,
+    // accessors bounded by the requested 16 bytes.
+    let caps = arch::cpu::caps();
+    let wc_kind = paging::effective_type(MemoryType::WriteCombining);
+    let straddle = mmio::map_mmio(0xfec0_1ff8, 0x10, MemoryType::WriteCombining).expect("straddle");
+    let (s0, s1) = straddle.span();
+    check!(
+        straddle.offset() == 0xff8
+            && s1 - s0 == 2 * FRAME_SIZE
+            && straddle.phys_base() == 0xfec0_1000,
+        "straddling mapping {s0:#x}..{s1:#x} offset {:#x}",
+        straddle.offset()
+    );
+    check!(
+        straddle.read_u8(0x10) == Err(MmioError::OutOfBounds),
+        "straddle bound"
+    );
+    // Rejected before any access: out of bounds, misaligned.
+    check!(
+        straddle.write_u8(0x10, 0) == Err(MmioError::OutOfBounds),
+        "straddle write bound"
+    );
+    check!(
+        straddle.write_u64(0x4, 0) == Err(MmioError::Misaligned),
+        "straddle misaligned write"
+    );
+    check!(
+        matches!(vm::translate(straddle.virt() + 8), Translation::Mapped { phys, flags, .. }
+            if phys == 0xfec0_2000 && flags.memory_type() == wc_kind),
+        "second page of the straddling mapping"
+    );
+    // MMIO above the RAM direct-map limit but below MAXPHYADDR.
+    let high_phys = caps.phys_limit() - 2 * FRAME_SIZE;
+    let high =
+        mmio::map_mmio(high_phys, FRAME_SIZE, MemoryType::Uncached).expect("MMIO near MAXPHYADDR");
+    check!(
+        high_phys >= kspace::direct_map_limit(),
+        "high MMIO test address is RAM"
+    );
     let virt = ioapic.virt();
-    drop(ioapic);
+    drop((ioapic, twin, straddle, high));
     check!(
         vm::translate(virt) == Translation::NotMapped,
         "MMIO not unmapped on drop"
     );
-    drop(wc);
     check!(mmio::live_mappings() == 0, "MMIO window not released");
+    check!(
+        super::memtype::live() == reservations,
+        "memory-type reservations not released"
+    );
     let kernel_phys = arch::kernel_phys(run as *const () as u64);
     let frame = super::allocate_frame().expect("frame");
     for (result, expected, what) in [
@@ -470,77 +606,230 @@ fn check_mmio() {
     ] {
         check!(result == Some(expected), "MMIO {what}: {result:?}");
     }
-    check!(
-        vm::map_page(
-            SCRATCH,
-            frame,
-            PageFlags::WRITABLE.with_type(MemoryType::Uncached),
-            MapMode::FailIfMapped
-        ) == Err(MapError::CacheAlias),
-        "UC alias of a RAM frame accepted"
-    );
+    let vga = PhysFrame::from_start(0xb8000).expect("aligned");
+    let device = PhysFrame::from_start(0xfec0_0000).expect("aligned");
+    for (result, expected, what) in [
+        (
+            vm::map_page(
+                SCRATCH,
+                frame,
+                PageFlags::WRITABLE.with_type(MemoryType::Uncached),
+                MapMode::FailIfMapped,
+            ),
+            MapError::CacheAlias,
+            "UC alias of RAM",
+        ),
+        (
+            vm::map_page(SCRATCH, vga, PageFlags::WRITABLE, MapMode::FailIfMapped),
+            MapError::CacheAlias,
+            "WB alias of the UC VGA page",
+        ),
+        (
+            vm::map_page(SCRATCH, device, PageFlags::WRITABLE, MapMode::FailIfMapped),
+            MapError::NotRam,
+            "WB mapping of device memory",
+        ),
+        (
+            vm::map_page(
+                mmio::MMIO_BASE,
+                frame,
+                PageFlags::WRITABLE,
+                MapMode::FailIfMapped,
+            ),
+            MapError::ProtectedRange,
+            "map_page into the MMIO window",
+        ),
+    ] {
+        check!(result == Err(expected), "{what}: {result:?}");
+    }
     let _ = super::free_frame(frame);
     check!(frame_stats().free == before, "MMIO tests leaked frames");
     report(format_args!(
-        "MMIO: IOAPIC page UC at {virt:#x} (supervisor, NX, offset kept), 3-page {} mapping, unmapped on drop; empty/overflow/beyond-MAXPHYADDR/kernel/RAM/WB requests and a UC alias of RAM rejected: PASS",
+        "MMIO: owned MmioMapping, volatile raw-pointer accessors (IOAPIC version {version:#x}, {} redirection entries), misaligned/out-of-bounds access rejected; registry: WC over UC rejected, same-type twin refcounted; page-straddling sub-page {} mapping; MMIO near MAXPHYADDR above RAM; drop unmaps + releases window and reservation; 6 invalid requests and 4 invalid map_page aliases rejected: PASS",
+        entries + 1,
         wc_kind.name()
     ));
 }
 
-/// Walk the whole kernel half: W^X, no USER, non-WB leaves never on RAM,
-/// direct-map leaves wholly RAM and counted by size.
+/// Bounded synthetic DMA contract (no device): an owned DMA32 descriptor
+/// ring and data buffer with alignment and no-cross constraints, written
+/// through the direct map, physical addresses inside the device's window.
+fn check_dma_contract() {
+    let before = frame_stats().free;
+    {
+        let ring = super::allocate_contiguous(
+            ContiguousRequest::new(4)
+                .align(64 << 10)
+                .below(DMA32_LIMIT)
+                .no_cross(64 << 10),
+        )
+        .expect("descriptor ring");
+        let buffer = super::allocate_contiguous(
+            ContiguousRequest::new(16)
+                .below(DMA32_LIMIT)
+                .no_cross(1 << 20),
+        )
+        .expect("data buffer");
+        check!(
+            ring.end() <= DMA32_LIMIT && ring.start().is_multiple_of(64 << 10),
+            "ring constraints"
+        );
+        check!(
+            buffer.end() <= DMA32_LIMIT && buffer.start() >> 20 == (buffer.end() - 1) >> 20,
+            "buffer constraints"
+        );
+        // Descriptors: (physical address, length) pairs a 32-bit device reads.
+        let descriptors = ring.as_mut_ptr().cast::<u64>();
+        for i in 0..16u64 {
+            let phys = buffer.start() + i * FRAME_SIZE;
+            check!(
+                phys + FRAME_SIZE <= DMA32_LIMIT,
+                "descriptor beyond 32 bits"
+            );
+            // SAFETY: the ring is owned and mapped RW through the direct map.
+            unsafe {
+                descriptors.add((2 * i) as usize).write_volatile(phys);
+                descriptors
+                    .add((2 * i + 1) as usize)
+                    .write_volatile(FRAME_SIZE);
+            }
+        }
+        // SAFETY: as above.
+        let ok = (0..16u64).all(|i| unsafe {
+            descriptors.add((2 * i) as usize).read_volatile() == buffer.start() + i * FRAME_SIZE
+        });
+        check!(ok, "descriptor ring readback");
+    }
+    check!(frame_stats().free == before, "DMA contract leaked frames");
+    report(format_args!(
+        "DMA contract (synthetic, no device): owned 16 KiB ring @64 KiB below 4 GiB no-cross 64 KiB, 64 KiB buffer no-cross 1 MiB, 16 descriptors < 2^32 written/read, freed on drop: PASS"
+    ));
+}
+
+/// AP trampoline page and the PMM / direct-map ceiling.
+fn check_platform_reservations() {
+    let page = super::ap_trampoline_page();
+    check!(
+        page != 0 && page + FRAME_SIZE <= 0xa_0000 && page >= 0x1000,
+        "AP trampoline page {page:#x}"
+    );
+    {
+        let frames = FRAMES.lock();
+        let frame = PhysFrame::from_start(page).expect("aligned");
+        check!(
+            !frames.is_allocatable(frame),
+            "AP trampoline page allocatable"
+        );
+    }
+    let stats = frame_stats();
+    check!(
+        stats.managed_limit == super::direct_map_capacity()
+            && stats.highest_managed <= kspace::direct_map_limit()
+            && stats.highest_allocated <= kspace::direct_map_limit(),
+        "PMM ceiling {:#x}/{:#x} vs direct map {:#x}",
+        stats.managed_limit,
+        stats.highest_managed,
+        kspace::direct_map_limit()
+    );
+    report(format_args!(
+        "ceiling: PMM managed limit = direct-map capacity {:#x} (min of 2^MAXPHYADDR, 512 GiB, 4-level); every managed frame (< {:#x}) is direct-mapped; AP trampoline page {page:#x} reserved below 1 MiB: PASS",
+        stats.managed_limit,
+        kspace::direct_map_limit()
+    ));
+}
+
 fn check_audit() {
     let root = paging::kernel_root_phys();
-    let frames = FRAMES.lock();
-    let map = frames.map();
-    let (mut leaves, mut wx, mut user, mut alias, mut non_ram_direct) = (0u64, 0, 0, 0, 0);
+    let layout = arch::kernel_layout();
+    let (image_start, protected_end) = (layout.image.0, layout.writable_start);
+    let (mut leaves, mut wx, mut user, mut alias, mut bad_direct) = (0u64, 0, 0, 0, 0);
     let mut sizes = [0u64; 3];
-    let mut non_wb = 0u64;
-    paging::for_each_leaf(root, 256..512, |leaf| {
-        leaves += 1;
-        let bytes = leaf.size.bytes();
-        if leaf.flags.contains(PageFlags::WRITABLE) && leaf.flags.contains(PageFlags::EXECUTABLE) {
-            wx += 1;
-        }
-        if leaf.flags.contains(PageFlags::USER) {
-            user += 1;
-        }
-        if leaf.flags.memory_type() != MemoryType::WriteBack {
-            non_wb += 1;
-            if map.overlaps_ram(leaf.phys, leaf.phys + bytes) {
-                alias += 1;
-            }
-        }
-        if (DIRECT_MAP_BASE..DIRECT_MAP_BASE + kspace::DIRECT_MAP_MAX).contains(&leaf.virt) {
-            sizes[match leaf.size {
-                PageSize::Size1G => 0,
-                PageSize::Size2M => 1,
-                PageSize::Size4K => 2,
-            }] += 1;
-            if leaf.phys != leaf.virt - DIRECT_MAP_BASE
-                || !map.is_ram_range(leaf.phys, leaf.phys + bytes)
-                || leaf.flags.memory_type() != MemoryType::WriteBack
+    let mut text_aliases = 0u64;
+    let mut non_wb = [(0u64, 0u64, MemoryType::WriteBack); 16];
+    let mut non_wb_count = 0usize;
+    {
+        let frames = FRAMES.lock();
+        let map = frames.map();
+        paging::for_each_leaf(root, 256..512, |leaf| {
+            leaves += 1;
+            let bytes = leaf.size.bytes();
+            if leaf.flags.contains(PageFlags::WRITABLE)
+                && leaf.flags.contains(PageFlags::EXECUTABLE)
             {
-                non_ram_direct += 1;
+                wx += 1;
             }
-        }
-    });
-    drop(frames);
+            if leaf.flags.contains(PageFlags::USER) {
+                user += 1;
+            }
+            if leaf.flags.memory_type() != MemoryType::WriteBack {
+                if map.overlaps_ram(leaf.phys, leaf.phys + bytes) {
+                    alias += 1;
+                }
+                if non_wb_count < non_wb.len() {
+                    non_wb[non_wb_count] = (leaf.phys, bytes, leaf.flags.memory_type());
+                }
+                non_wb_count += 1;
+            }
+            if (DIRECT_MAP_BASE..DIRECT_MAP_BASE + kspace::DIRECT_MAP_MAX).contains(&leaf.virt) {
+                sizes[match leaf.size {
+                    PageSize::Size1G => 0,
+                    PageSize::Size2M => 1,
+                    PageSize::Size4K => 2,
+                }] += 1;
+                let covers_text = leaf.phys < protected_end && leaf.phys + bytes > image_start;
+                if covers_text {
+                    text_aliases += 1;
+                }
+                if leaf.phys != leaf.virt - DIRECT_MAP_BASE
+                    || !map.is_ram_range(leaf.phys, leaf.phys + bytes)
+                    || leaf.flags.memory_type() != MemoryType::WriteBack
+                    || leaf.flags.contains(PageFlags::EXECUTABLE)
+                    || leaf.flags.contains(PageFlags::USER)
+                    || (covers_text
+                        && (leaf.size != PageSize::Size4K
+                            || leaf.flags.contains(PageFlags::WRITABLE)))
+                {
+                    bad_direct += 1;
+                }
+            }
+        });
+    }
     check!(wx == 0, "{wx} writable+executable kernel leaves");
     check!(user == 0, "{user} user-accessible kernel leaves");
     check!(alias == 0, "{alias} non-WB leaves alias RAM");
     check!(
-        non_ram_direct == 0,
-        "{non_ram_direct} direct-map leaves cover non-RAM or are not WB identity-offset"
+        sizes[0] == 0,
+        "{} 1 GiB direct-map leaves (deferred)",
+        sizes[0]
     );
-    let (giant, large, small) = kspace::direct_map_pages();
     check!(
-        sizes == [giant, large, small],
-        "direct-map audit {sizes:?} differs from the switch ({giant}, {large}, {small})"
+        bad_direct == 0,
+        "{bad_direct} direct-map leaves violate supervisor/NX/WB/RAM/identity-offset or give kernel text/rodata a writable alias"
+    );
+    check!(
+        non_wb_count <= non_wb.len(),
+        "too many non-WB leaves to cross-check"
+    );
+    // Every non-WB leaf matches its memory-type registry reservation.
+    for &(phys, bytes, kind) in &non_wb[..non_wb_count] {
+        let mut page = phys;
+        while page < phys + bytes {
+            check!(
+                super::memtype::type_of(page) == Some(kind),
+                "{} leaf at {page:#x} not reserved with that type",
+                kind.name()
+            );
+            page += FRAME_SIZE;
+        }
+    }
+    let (large, small) = kspace::direct_map_pages();
+    check!(
+        sizes[1] == large && sizes[2] == small,
+        "direct-map audit {sizes:?} differs from the switch ({large}, {small})"
     );
     report(format_args!(
-        "audit: {leaves} kernel leaves: no W+X, no USER, {non_wb} non-WB leaves none aliasing RAM; direct map {} x 1 GiB + {} x 2 MiB + {} x 4 KiB, every page wholly RAM, WB: PASS",
-        sizes[0], sizes[1], sizes[2]
+        "audit: {leaves} kernel leaves: no W+X, no USER, {non_wb_count} non-WB leaves each matching its memory-type reservation and none aliasing RAM; direct map {} x 2 MiB + {} x 4 KiB (no 1 GiB), every page supervisor, NX, WB, wholly RAM; {text_aliases} kernel text/rodata aliases all 4 KiB read-only: PASS",
+        sizes[1], sizes[2]
     ));
 }
 

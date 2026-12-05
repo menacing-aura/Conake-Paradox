@@ -24,7 +24,7 @@ It is **not a Linux distribution**. The project starts with an independent x86_6
 - [x] Console/TTY (VGA terminal + COM2 mirror), blocking keyboard READ, interactive Paradox Shell
 - [x] Spawn/wait/exit status, process table and cleanup, user heap (BRK), wait queues, handles, pipes, limits, crash reports, shutdown/reboot through init — tested in QEMU (see [userspace](docs/userspace.md))
 - [x] Higher-half kernel at 0xffffffff80000000, kernel lower half empty (PDX-008HH, QEMU-verified)
-- [x] CPUID MAXPHYADDR/capabilities, per-segment bitmap frame allocator managing RAM above 4 GiB, DMA/DMA32/Normal zones, contiguous aligned allocation, 1 GiB/2 MiB/4 KiB direct map, PAT memory types (WB/WT/UC/WC), MMIO mapping API, page-table reclamation, firmware-map torture tests — tested in QEMU up to 16 GiB (PDX-008M, see docs/memory.md); not yet run on hardware
+- [x] CPUID MAXPHYADDR/capabilities, per-segment bitmap frame allocator managing RAM above 4 GiB, DMA/DMA32/Normal zones, owned contiguous allocation (alignment/min/max/no-cross), 2 MiB/4 KiB direct map with read-only kernel aliases, PAT memory types (WB/UC/WC) with an active memory-type registry, owned MMIO mappings with volatile accessors, post-invalidation page-table reclamation, memory lock order, firmware-map torture tests — tested in QEMU up to 16 GiB (PDX-008M, see docs/memory.md); not yet run on hardware
 - [ ] Graphical compositor
 - [ ] Paradox Hub app store
 
@@ -69,8 +69,8 @@ and attach a terminal to it, e.g. `-serial file:com1.log -serial stdio`
 
 PDX-008M memory checks (CPUID, PAT, zones, >4 GiB RAM, contiguous, MMIO,
 page-table reclamation, audit, torture): `tools/test-memory-modern.py`
-(defaults 128 MiB, 5 GiB, 5 GiB with 36-bit MAXPHYADDR, 8 GiB with 1 GiB pages; add
-`--memory 16384:qemu64,+pdpe1gb` etc.).
+(defaults 128 MiB, 5 GiB, 5 GiB with 36-bit and 39-bit MAXPHYADDR, 8 GiB
+with the 1 GiB-page CPU flag; add `--memory 16384:qemu64,+pdpe1gb` etc.).
 
 Real-hardware checkpoint (PDX-008H): see `docs/hardware-checkpoint.md` for
 the test images, USB writing, firmware settings, expected screens and the

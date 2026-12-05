@@ -50,6 +50,8 @@ pub struct BootMemoryInfo {
     pub boot_info: (u64, u64),
     /// Raw firmware entries seen (including zero-length ones).
     pub firmware_entries: usize,
+    /// PDX-008M: usable entries rejected because base + length overflows.
+    pub rejected_entries: usize,
 }
 
 /// Parse the Multiboot2 handoff.
@@ -86,6 +88,7 @@ pub fn parse(
         firmware: RegionList::new(),
         boot_info: (info, info + u64::from(total_size)),
         firmware_entries: 0,
+        rejected_entries: 0,
     };
     let mut saw_memory_map = false;
     let mut offset = 8u32;
@@ -142,28 +145,32 @@ fn parse_memory_map(
     }
     let mut entry = offset + 16;
     while entry + entry_size <= offset + size {
-        let (start, end, kind) = firmware_region(
+        out.firmware_entries += 1;
+        match firmware_region(
             read_u64(bytes, entry),
             read_u64(bytes, entry + 8),
             read_u32(bytes, entry + 16),
             crate::arch::x86_64::cpu::caps().phys_limit(),
-        );
-        out.firmware_entries += 1;
-        out.firmware.push(start, end, kind)?;
+        ) {
+            Some((start, end, kind)) => out.firmware.push_firmware(start, end, kind)?,
+            None => out.rejected_entries += 1,
+        }
         entry += entry_size;
     }
     Ok(())
 }
 
-/// Convert one Multiboot2 memory-map entry. PDX-008M: clip to the detected
-/// MAXPHYADDR limit (`phys_limit`, never above the architectural 2^52); an
-/// overflowing length is clipped too rather than wrapping.
+/// Convert one Multiboot2 memory-map entry (PDX-008M). The range is clipped
+/// to the detected MAXPHYADDR limit (`phys_limit`, never above 2^52). When
+/// `base + length` overflows, a usable entry is rejected (`None`: never
+/// trust overflowing RAM) and any other kind is clipped to the limit (the
+/// safe direction: more stays reserved).
 pub fn firmware_region(
     base: u64,
     length: u64,
     kind: u32,
     phys_limit: u64,
-) -> (u64, u64, RegionKind) {
+) -> Option<(u64, u64, RegionKind)> {
     let kind = match kind {
         1 => RegionKind::Usable,
         2 => RegionKind::Reserved,
@@ -173,9 +180,12 @@ pub fn firmware_region(
         _ => RegionKind::Unknown,
     };
     let limit = phys_limit.min(MAX_PHYS);
-    let start = base.min(limit);
-    let end = base.saturating_add(length).min(limit);
-    (start, end, kind)
+    let end = match base.checked_add(length) {
+        Some(end) => end,
+        None if kind == RegionKind::Usable => return None,
+        None => u64::MAX,
+    };
+    Some((base.min(limit), end.min(limit), kind))
 }
 
 fn read_u32(bytes: &[u8], offset: u32) -> u32 {

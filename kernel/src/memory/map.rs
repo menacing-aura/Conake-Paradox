@@ -28,6 +28,8 @@ pub enum RegionKind {
     BootstrapStack,
     /// The bootstrap page tables currently loaded in CR3.
     BootstrapPageTables,
+    /// PDX-008M: one low page kept for future SMP AP startup (SIPI target).
+    ApTrampoline,
     /// PDX-008M: the frame allocator's bitmap, carved from usable RAM.
     AllocatorMetadata,
     /// Firmware-reserved range.
@@ -50,10 +52,11 @@ impl RegionKind {
             Self::BootInfo => 4,
             Self::BootstrapStack => 5,
             Self::BootstrapPageTables => 6,
-            Self::AllocatorMetadata => 7,
-            Self::Reserved | Self::Unknown => 8,
-            Self::AcpiNvs => 9,
-            Self::BadMemory => 10,
+            Self::ApTrampoline => 7,
+            Self::AllocatorMetadata => 8,
+            Self::Reserved | Self::Unknown => 9,
+            Self::AcpiNvs => 10,
+            Self::BadMemory => 11,
         }
     }
 
@@ -70,6 +73,7 @@ impl RegionKind {
                 | Self::BootstrapStack
                 | Self::BootstrapPageTables
                 | Self::AllocatorMetadata
+                | Self::ApTrampoline
         )
     }
 
@@ -83,6 +87,7 @@ impl RegionKind {
             Self::BootstrapStack => "boot-stack",
             Self::BootstrapPageTables => "boot-page-tables",
             Self::AllocatorMetadata => "frame-bitmap",
+            Self::ApTrampoline => "ap-trampoline",
             Self::Reserved => "reserved",
             Self::Unknown => "unknown",
             Self::AcpiNvs => "acpi-nvs",
@@ -162,6 +167,43 @@ impl RegionList {
     /// firmware entries near the top of the address space).
     pub fn push_len(&mut self, start: u64, len: u64, kind: RegionKind) -> Result<(), MapError> {
         let end = start.checked_add(len).ok_or(MapError::Overflow)?;
+        self.push(start, end, kind)
+    }
+
+    /// PDX-008M semantic rounding for firmware entries: usable RAM rounds
+    /// inward to whole pages (a partial page is never usable), every other
+    /// kind rounds outward (a page touched by a reserved byte is reserved).
+    /// Zero-length and sub-page usable entries vanish.
+    pub fn push_firmware(
+        &mut self,
+        start: u64,
+        end: u64,
+        kind: RegionKind,
+    ) -> Result<(), MapError> {
+        if end < start {
+            return Err(MapError::InvertedRange);
+        }
+        if end == start {
+            return Ok(());
+        }
+        const PAGE: u64 = 4096;
+        let (start, end) = if kind == RegionKind::Usable {
+            (
+                start
+                    .checked_next_multiple_of(PAGE)
+                    .ok_or(MapError::Overflow)?,
+                end & !(PAGE - 1),
+            )
+        } else {
+            (
+                start & !(PAGE - 1),
+                end.checked_next_multiple_of(PAGE)
+                    .ok_or(MapError::Overflow)?,
+            )
+        };
+        if start >= end {
+            return Ok(());
+        }
         self.push(start, end, kind)
     }
 

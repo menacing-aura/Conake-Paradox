@@ -203,212 +203,253 @@ halt. `utest attack` adds user reads of the higher-half image, the old low
 image address, the direct map and a retired identity address (all must
 crash the process with #PF).
 
-## Memory + CPU platform modernization (PDX-008M, implemented, QEMU-verified)
+## Memory + CPU platform modernization (PDX-008M, implemented, QEMU-verified, amended)
 
-PDX-008M removes the remaining fixed assumptions: a 52-bit physical width, a
-4 GiB allocator ceiling, PCD/PWT-only caching, no zones, no contiguous or MMIO
-API, and page-table leaks on unmap.
+PDX-008M removes the remaining fixed assumptions (52-bit physical width,
+4 GiB allocator ceiling, PCD/PWT-only caching, no zones, no contiguous or
+MMIO API, page-table leaks). The manager's amendment (independent review)
+added hard requirements A1-A16; each is marked below.
 
-### CPU capabilities (`arch/x86_64/cpu.rs`)
+### Higher-half partition (fixed, documented)
 
-`cpu::detect()` runs first in `memory::init` and decodes CPUID into
-`CpuCaps`: MAXPHYADDR and linear width (0x80000008), NX and 1 GiB pages
-(0x80000001), PAT/PGE/PSE (leaf 1), LA57 (leaf 7). Without leaf 0x80000008
-the SDM default of 36 bits is used. MAXPHYADDR outside 32..=52, a linear
-width other than 48/57, or no extended leaves is rejected (`CpuCapsError`),
-and boot stops with a diagnostic. LA57 is recorded only; Paradox stays on
-4-level paging. Every user of the physical width reads it from here: the page
-table entry mask (`paging::ADDRESS_MASK`, set at `paging::init`), leaf
-validation (`MapError::PhysicalOutOfRange`), firmware-entry clipping
-(`multiboot2::firmware_region`), the managed limit and MMIO checks. The
-QEMU qemu64 CPU reports 40 bits; the reference i5-2520M reports 36.
+| P4 slots | Base | Region | Size / guard |
+|---|---|---|---|
+| 0..255 | 0x0000_0000_0000_0000 | user (process-owned) | kernel lower half empty |
+| 256 | 0xffff_8000_0000_0000 | direct map of RAM | 512 GiB; slots 257..383 unmapped guard |
+| 384 | 0xffff_c000_0000_0000 | scratch / VGA window (0xffff_c000_4000_0000) | 512 GiB |
+| 385 | 0xffff_c080_0000_0000 | MMIO arena | 64 GiB used of the slot; 386..415 unmapped guard |
+| 416 | 0xffff_d000_0000_0000 | kernel heap | |
+| 448 | 0xffff_e000_0000_0000 | kernel stacks (guard pages) | |
+| 511 | 0xffff_ffff_8000_0000 | kernel image | top 2 GiB |
 
-### Physical allocator: per-segment bitmaps (`memory/frame.rs`)
+### A1. One physical ceiling for the PMM and the direct map
 
-- After normalization, every frame-aligned run of pool-capable memory
-  (usable, plus boot-only regions that are reclaimed later) below the
-  managed limit becomes a segment, split at 16 MiB and 4 GiB so each
-  segment lies in one zone. At most `MAX_SEGMENTS` (200).
-- One shared bitmap, one bit per segment frame (set = free). Metadata
-  scales with RAM the map describes: 32 KiB per GiB (8 KiB at 128 MiB,
-  164 KiB at 5 GiB, 516 KiB at 16 GiB), never with the address space.
-- The bitmap is carved from usable RAM below the early 1 GiB window
-  (preferring >= 16 MiB), marked `frame-bitmap` (`RegionKind::AllocatorMetadata`)
-  in the map, and only then are segments built, so it can never be handed
-  out. It is reached through `phys_to_virt` on each access and moves with
-  the physical window at the PDX-008H switch.
-- Inside a segment the lowest free frame is taken (a per-segment hint never
-  passes a free frame); frees move the hint down, so reuse is deterministic.
-- `check_consistency()` recomputes every count from the bitmap and checks
-  segment order, zone purity and stray bits (run after the boot drain and
-  every torture case).
-- Why not a buddy allocator: nothing needs high-order allocation at speed
-  yet; contiguous requests are rare (drivers at init). Bitmaps keep the
-  allocator small, bounded and easy to audit.
+`memory::direct_map_capacity() = min(2^MAXPHYADDR, 512 GiB)` (4-level paging,
+one P4 slot). It is the frame allocator's managed limit and the direct-map
+build capacity, so every allocatable frame is direct-mapped
+(`phys_to_virt` cannot fail for a PMM frame). Usable RAM above it is counted
+as `unmanaged-usable`, printed with a boot `WARNING` line, never mapped,
+never allocated. MMIO may still target physical addresses above the RAM
+limit (up to MAXPHYADDR) through the MMIO arena. Boot check: `managed limit
+== capacity`, highest managed/allocated frame <= direct-map limit.
 
-APIs (`memory`): `allocate_frame()` (Normal, then DMA32, then DMA, always
-inside the current physical window), `allocate_below(limit)` (lowest frame
-under a limit), `allocate_from_zone(zone)`, `free_frame()`,
-`allocate_contiguous(count, alignment, max_phys)` / `free_contiguous(range)`.
-None of these are reachable from ring 3.
+### A2. Sparse allocator metadata, heapless bootstrap
+
+Per-segment bitmaps (`memory/frame.rs`): every frame-aligned run of
+pool-capable RAM below the ceiling is a segment (split at 16 MiB and 4 GiB,
+so each lies in one zone); one bit per segment frame, set = free. Metadata
+is proportional to managed RAM, never to the highest address: RAM at 0 and
+at 256 GiB costs 4092 words (31 KiB), not 8 MiB flat (torture
+`sparse-high`); 16 GiB costs 516 KiB.
+
+Bootstrap sequence (no heap, no allocator needed to start the allocator):
+1. `cpu::detect()` (CPUID) and Multiboot2 parse through the 1 GiB
+   bootstrap identity window.
+2. Firmware entries normalized into a fixed-size `RegionList` (A7) plus
+   kernel/boot/AP-trampoline overlays; `MemoryMap::rebuild` sorts and
+   resolves overlaps in place (fixed arrays, static storage).
+3. Segments are computed from the map; the bitmap size is known.
+4. The bitmap is carved from usable RAM below 1 GiB (reachable through the
+   identity window), marked `frame-bitmap` in the map, the map is rebuilt,
+   segments recomputed (the bitmap can never be handed out).
+5. The bitmap is zeroed and usable segments filled. Allocation works.
+6. Heap init, then the PDX-008H switch builds the direct map (tables from
+   the allocator) and the bitmap moves with the physical window.
+
+Inside a segment the lowest free frame is taken; a per-segment hint never
+passes a free frame, so reuse is deterministic. `check_consistency()`
+recounts everything from the bitmap. A buddy allocator is not justified yet.
 
 ### Zones
 
 | Zone | Range | Use |
 |---|---|---|
-| DMA | 0 .. 16 MiB | legacy ISA DMA; generic allocation takes it last |
-| DMA32 | 16 MiB .. 4 GiB | 32-bit DMA engines (`allocate_from_zone(Dma32)` / `allocate_below(4 GiB)`) |
-| Normal | 4 GiB and up | preferred by the generic allocator |
+| DMA | 0 .. 16 MiB | legacy ISA DMA; taken last |
+| DMA32 | 16 MiB .. 4 GiB | 32-bit DMA engines, future AP bootstrap PML4 |
+| Normal | 4 GiB and up | generic allocations first (A12: DMA32 preserved while Normal is free) |
 
-Per-zone totals and free counts are kept; a free returns the frame to the
-zone its address belongs to.
+APIs: `allocate_frame()`, `allocate_below(limit)`, `allocate_from_zone(z)`,
+`free_frame()`, `allocate_contiguous(ContiguousRequest) -> ContiguousFrames`.
+None are reachable from ring 3.
 
-### Contiguous allocation
+### A3. Direct-map security
 
-`allocate_contiguous(count, alignment, max_phys)`: `count` > 0 and
-`count * 4 KiB` must not overflow or exceed the managed range (`BadCount`);
-alignment must be a power of two >= 4 KiB and not larger than the managed
-range (`BadAlignment`). The search walks runs of physically adjacent segments
-(so a run may cross the 4 GiB zone split when RAM is continuous there) and
-never crosses a gap or a non-usable region. It tries Normal-only placement,
-then from 16 MiB, then from 0 (a `max_phys` at or below 4 GiB skips the
-first pass). Frames are taken only after a whole run is found (all or
-nothing). `free_contiguous` validates every frame before freeing any.
+Every direct-map leaf is supervisor-only, NX and WB. The kernel image's
+frames are mapped with 4 KiB pages only; .text/.rodata frames are aliased
+read-only, so they never gain a writable alias. The boot audit walks every
+direct-map leaf and fails on: USER, executable, non-WB, not identity-offset,
+not wholly RAM, or a kernel text/rodata alias that is writable or not 4 KiB.
 
-### Direct map and page sizes
+### A4. Page sizes (1 GiB deferred)
 
-The direct map keeps P4 slot 256 (`DIRECT_MAP_BASE + P`). Its capacity is
-`memory::direct_map_capacity() = min(2^MAXPHYADDR, 512 GiB)`. The frame
-allocator manages the same range (managed limit), so every allocatable frame
-is direct-mapped. Usable RAM above the limit is counted as
-`unmanaged-usable` and printed with a `WARNING` line at boot; it is neither
-mapped nor allocated (no silent truncation). Raising the limit means using
-more than one P4 slot for the direct map.
+`kspace::plan_direct_map` merges RAM-type regions (`RegionKind::is_ram`)
+into runs; any gap or non-RAM region (reserved, MMIO hole, ACPI NVS, bad,
+unknown, legacy low memory) ends a run. A page is 2 MiB only when the whole
+aligned block lies inside one run and does not touch the kernel image;
+otherwise 4 KiB (edges, holes, firmware boundaries, kernel frames). The
+direct map has one memory type (WB), so no 2 MiB page spans a cache-type
+boundary; non-WB memory lives only in the MMIO arena / VGA window. 1 GiB
+pages are not used even when CPUID reports them (`map_large_into` refuses
+them). Example counts: 5 GiB `2558 x 2 MiB, 737 x 4 KiB`.
 
-`kspace::plan_direct_map` merges RAM-type regions (`RegionKind::is_ram`:
-usable, ACPI reclaimable, kernel, boot info/stack/tables, frame bitmap) into
-runs; any gap or non-RAM region (reserved, MMIO holes, ACPI NVS, bad,
-unknown, legacy low memory) ends a run. Inside a run each page is the largest
-of 1 GiB (if the CPU has them), 2 MiB, 4 KiB that is naturally aligned, lies
-wholly inside the run and does not overlap the kernel text/rodata span
-(aliased read-only with 4 KiB pages). So a large page can never bridge a hole.
-The boot line reports the counts, e.g. QEMU 16 GiB with 1 GiB pages:
-`14 x 1 GiB, 1022 x 2 MiB, 736 x 4 KiB`; 5 GiB without: `0 x 1 GiB, 2558 x
-2 MiB, 736 x 4 KiB`. The PDX-008M audit walks the live tables and recounts.
+### A5. Active memory-type enforcement (`memory/memtype.rs`)
 
-### PAT and memory types
+Invariant: each physical page has at most one memory type across all
+mappings. RAM is implicitly WB (the direct map). Every non-WB mapping must
+first reserve its physical range in the registry: overlapping RAM, or an
+overlapping reservation of another type, is refused; same range and type is
+reference-counted. `vm::map_page` maps only WB and only RAM frames
+(`NotRam` otherwise) and refuses pages the registry holds non-WB
+(`CacheAlias`). The VGA page is reserved UC for the kernel's lifetime. The
+boot audit cross-checks every non-WB leaf against its reservation.
 
-`vm::MemoryType` is the only cache interface generic code sees:
-`WriteBack` (RAM, default), `WriteThrough`, `Uncached` (MMIO, VGA),
-`WriteCombining` (future framebuffers). `PageFlags::with_type(kind)` carries
-it; `paging` encodes it. IA32_PAT is programmed once in `paging::init`
-(caches flushed with WBINVD around the write, TLB reloaded); MTRRs are not
-touched.
+### A6. PAT
 
-| PAT index (PAT,PCD,PWT) | Type | Used for |
-|---|---|---|
-| 0 (0,0,0) | WB | RAM, kernel image, direct map |
-| 1 (0,0,1) | WT | `WriteThrough` |
-| 2 (0,1,0) | UC- | unused |
-| 3 (0,1,1) | UC | `Uncached` |
-| 4 (1,0,0) | WB | unused |
-| 5 (1,0,1) | WC | `WriteCombining` |
-| 6 (1,1,0) | UC- | unused |
-| 7 (1,1,1) | UC | unused |
+`IA32_PAT = 0x0007010600070406` (index: 0 WB, 1 WT, 2 UC-, 3 UC, 4 WB,
+5 WC, 6 UC-, 7 UC). Entries 0-3 equal the power-on defaults, so PAT=0
+encodings keep their meaning. Public types are only `WriteBack`,
+`Uncached`, `WriteCombining` (WT is not exposed). Encoding: UC = PCD|PWT;
+WC = PAT|PWT where the PAT bit is **bit 7 in a 4 KiB PTE** (`PAT_4K`) and
+**bit 12 in a 2 MiB entry** (`PAT_LARGE`, bit 7 is PS there). Programming
+follows the SDM sequence: interrupts off, CR0.CD=1, WBINVD, WRMSR, WBINVD,
+full TLB flush (CR4.PGE toggle or CR3 reload), CR0.CD=0. Without PAT
+(CPUID), nothing is written and WC requests fall back to UC
+(`paging::effective_type`), never to a cached type. MTRRs are untouched.
 
-`IA32_PAT = 0x0007010600070406`. Entries 0-3 equal the power-on defaults, so
-every PAT=0 encoding (all mappings made before PAT is set) keeps its meaning.
-The PAT bit is bit 7 in a 4 KiB PTE and bit 12 in a 2 MiB / 1 GiB entry.
-Without CPU PAT support `WriteCombining` fails (`MemoryTypeUnsupported`).
-`translate` and the leaf walker decode the type back from the entry.
+### A7. Firmware map normalization
 
-### Cache-alias rule and audit
+- `firmware_region`: clip to MAXPHYADDR; when base+length overflows, a usable
+  entry is rejected and any other kind is clipped to the limit.
+- `RegionList::push_firmware`: zero-length entries ignored; usable rounds
+  inward to pages, every other kind rounds outward (a page touched by a
+  reserved byte is reserved).
+- Overlap precedence (semantic, `RegionKind::priority`): bad > ACPI NVS >
+  reserved/unknown > frame bitmap > AP trampoline > boot page tables > boot
+  stack > boot info > kernel > ACPI reclaimable > legacy low memory > usable.
+  Reserved wins over ACPI reclaimable; ACPI reclaimable stays unavailable
+  (no reclaim operation exists until ACPI parsing does).
+- Overlays: 0..1 MiB legacy (includes frame 0), kernel image, boot info,
+  boot stack, boot page tables, AP trampoline, frame bitmap. Multiboot2
+  modules are not used by Paradox (none loaded).
 
-RAM is direct-mapped WB, so any other mapping of a RAM frame must be WB:
-`vm::map_page` rejects a non-WB mapping of RAM (`CacheAlias`) and `map_mmio`
-rejects any range containing RAM. The VGA window maps 0xB8000 (legacy low
-memory, not RAM, not direct-mapped) UC. The boot audit walks every kernel
-leaf (P4 256..511) and checks: no writable+executable leaf, no USER leaf,
-no non-WB leaf overlapping RAM, every direct-map leaf identity-offset, WB and
-wholly RAM, and the direct-map page counts match the switch.
+### A8 / A13. Contiguous allocation (`ContiguousFrames`)
 
-### MMIO mapping API (`memory/mmio.rs`)
+`allocate_contiguous(ContiguousRequest { frames, alignment, min_phys,
+max_phys, boundary })` returns an owned, non-Copy `ContiguousFrames`;
+dropping it frees the whole run (no partial or double free is expressible).
+Checks: count > 0 and its byte size fits (`BadCount`); alignment a power of
+two >= 4 KiB (`BadAlignment`); boundary 0 or a power of two >= the run
+(`BadBoundary`); `min_phys < max_phys` (`BadRange`). The run never crosses a
+gap, a non-usable region or a multiple of `boundary`, may cross the 4 GiB
+zone split when RAM is continuous, prefers Normal unless `max_phys` <= 4 GiB,
+and frames are taken only after a whole run is found (atomic).
 
-`map_mmio(phys, len, kind) -> MmioMapping` maps device memory into a
-dedicated 64 GiB window at `0xffff_c080_0000_0000` (P4 slot 385; its P3 is
-created at the address-space switch so later mappings are shared with every
-process root). Pages are supervisor-only, NX, writable, with an explicit
-non-WB type. Rejected: empty, overflowing, beyond MAXPHYADDR, overlapping RAM
-(including the kernel image), or WB requests. Ranges are page-rounded; the
-returned `virt()` keeps the sub-page offset. Dropping the mapping unmaps the
-pages and releases the window range. No driver uses it yet.
+### A9. MMIO (`memory/mmio.rs`)
 
-### Page-table ownership and reclamation
+`map_mmio(phys, len, kind)` -> owned `MmioMapping` (aligned physical base,
+byte offset, requested length, virtual range, effective type, reservation).
+Sub-page starts/lengths map every page they touch. Pages: supervisor, NX,
+writable, explicit UC/WC (WC -> UC without PAT), inside the MMIO arena only
+(`vm::map_mmio_page`). Rejected: empty, overflow, beyond MAXPHYADDR, RAM
+(including the kernel), WB, type conflicts. Access only through bounds- and
+alignment-checked volatile `read_u8/u32/u64` / `write_u8/u32/u64` on raw
+pointers; no `&T`/`&mut T`. Drop: unmap every page (each invalidated),
+release the arena range, release the reservation. Callers must quiesce the
+device first.
+
+### A10. Page-table reclamation (`arch/x86_64/tlb.rs`)
 
 | Tables | Owner | Reclaimed |
 |---|---|---|
 | kernel P4 | kernel | never |
-| P3 under kernel P4 slots 256..511 | shared by every process root (copied P4 entries) | never |
-| P2/P1 in the kernel half | kernel | when emptied by `unmap_page` (after INVLPG) |
+| P3 under kernel P4 slots 256..511 | shared by every process root | never (pinned) |
+| P2/P1 in the kernel half | kernel | when emptied by `unmap_page` |
 | lower-half tables of a process | that `UserAddressSpace` | when the process is destroyed |
 
-`unmap_page` frees an emptied P1, then an emptied P2, only for kernel-half
-addresses; it never frees a P3 or anything in the lower half, so shared or
-process-owned structures cannot be freed under a live root.
+Order: unlink the parent entry -> queue the frame in `tlb::Gather` ->
+`Gather::flush` (INVLPG, which also drops paging-structure-cache entries) ->
+`Gather::finish` frees. `finish` panics if a frame was queued after the last
+flush. All invalidation goes through `tlb::invalidate_page`; SMP will make
+`Gather::flush` a shootdown that completes before `finish`, without changing
+callers.
 
-### Physical memory above 4 GiB
+### A11. Lock hierarchy
 
-Usable RAM above 4 GiB forms the Normal zone, is direct-mapped and is the
-generic allocator's first choice. Before the PDX-008H switch only the low
-1 GiB is reachable, so early allocations are confined to the window.
+`MmioWindow (0) -> MemTypes (1) -> PageTables (2) -> Frames (3)`
+(`sync::LockLevel`, `OrderedLock`). Taking a lock while holding one at the
+same or a higher level panics ("lock order violation"), in release builds
+too. Paths: `map_mmio` takes window, registry, page tables (-> frames) one
+after another, never nested in reverse; page-table code may allocate or free
+frames (PageTables -> Frames); the frame lock never calls into the VMM. No
+lock is held while waiting for a (future) shootdown. Single CPU: the held
+set is global; SMP makes it per-CPU.
+
+### A12. Low memory and SMP groundwork (no SMP)
+
+One firmware-usable page below 1 MiB (highest in 0x1000..0x9f000, not frame
+0, not boot info) is reserved as `ap-trampoline` (0x9e000 in QEMU), never
+allocatable, direct-mapped WB. `allocate_below(4 GiB)` keeps a future AP
+bootstrap PML4 placeable below 4 GiB. Generic allocations prefer Normal.
+
+### A14. MAXPHYADDR
+
+`CpuCaps` from CPUID 0x80000008 (36-bit default without it; 32..=52
+accepted; linear width 48/57; LA57 recorded, not enabled). The entry
+address mask is `((1 << M) - 1) & !0xfff` (set at `paging::init`), every
+leaf target is checked (`PhysicalOutOfRange`), CR3 loads are checked
+(aligned, inside M), firmware entries and MMIO are clipped/checked. QEMU
+widths tested: 36, 39, 40.
 
 ### Verification (tools/test-memory-modern.py)
 
-Boot self-test `memory/modern.rs` (after the switch) plus
-`memory/torture.rs`:
+Boot self-test `memory/modern.rs` plus `memory/torture.rs`:
 
-- CPUID decoder: valid words, 31/53-bit MAXPHYADDR and a 52-bit linear width
-  rejected, 36-bit default without 0x80000008, LA57 recorded.
-- PAT MSR value; WB/WT/UC/WC encode/decode for 4 KiB and 2 MiB leaves;
-  direct map and kernel WB, VGA UC.
-- Above 4 GiB (when present): a generic frame above 0xffffffff zeroed via the
-  direct map, mapped elsewhere, read/written both ways, unmapped, freed,
-  reused.
-- Zones: DMA32 frames below 4 GiB, Normal untouched, frees back to zone.
-- Contiguous: 1, 16 (64 KiB aligned), 512 (2 MiB aligned, below 4 GiB),
-  impossible/misaligned rejected without allocation, deterministic reuse.
-- Page tables: 64 map/unmap rounds in fresh GiBs reclaim 128 tables, free
-  frames and the table count return to baseline.
-- MMIO: IOAPIC page UC (mapped, never accessed), a 3-page WC mapping,
-  unmapped on drop, six invalid requests and a UC alias of RAM rejected.
-- Kernel-space audit and direct-map hole probes (start, middle, last page of
-  every gap or non-RAM range below the direct-map limit: not mapped).
-- Torture: overlapping regions, mid-page bounds, tiny regions, ACPI/NVS/bad/
-  unknown types, duplicates and shuffled order, RAM right below/above 4 GiB,
-  entries crossing or beyond a 36-bit MAXPHYADDR, overflowing lengths, a
-  64 GiB region with a bad frame, zone exhaustion, contiguous edge cases
-  (a 272 MiB run across 4 GiB, fragmentation), and a direct-map plan over
-  holes inside aligned 1 GiB/2 MiB blocks. Every frame drained is checked
-  against an oracle built from the raw entries.
-- The PDX-004 boot drain now exhausts every managed frame, including above
-  4 GiB, checks uniqueness (ascending per zone) and allocator consistency.
+- CPUID decoder (valid, 31/53-bit and 52-bit-linear rejected, 36 default,
+  LA57 recorded).
+- PAT MSR; WB/UC/WC encodings for 4 KiB (bit 7) and 2 MiB (bit 12, PS
+  untouched), round trip, WC->UC fallback without PAT; live types.
+- Above 4 GiB: a generic frame > 0xffffffff zeroed via the direct map,
+  mapped elsewhere, read/written both ways, unmapped, freed, reused.
+- Zones; bootstrap-PML4 frame below 4 GiB; 256 generic frames all Normal
+  with DMA32/DMA untouched (when Normal exists).
+- `ContiguousFrames`: 1, 16 @64 KiB, 512 @2 MiB below 4 GiB, 16 no-cross
+  64 KiB; invalid requests rejected without allocation; drop frees.
+- Page tables: 64 map/unmap rounds reclaim 128 tables, each freed strictly
+  after its invalidation; free frames and table count back to baseline.
+- MMIO: IOAPIC version register read through the volatile helpers (QEMU:
+  24 redirection entries), misaligned/out-of-bounds accesses rejected, WC
+  over UC rejected, same-type twin refcounted, page-straddling sub-page
+  mapping, MMIO near MAXPHYADDR above RAM, drop releases everything, invalid
+  requests and map_page aliases rejected.
+- Synthetic DMA contract: owned DMA32 ring/buffer with alignment and
+  no-cross constraints, descriptors < 2^32 (no device).
+- Kernel-space audit (W^X, USER, registry cross-check, direct-map
+  supervisor/NX/WB/RAM, text/rodata aliases 4 KiB read-only, no 1 GiB).
+- Holes not direct-mapped; PMM ceiling = direct-map capacity; AP trampoline.
+- Lock order: holding Frames forbids outer locks; nothing held at the end.
+- Torture (13 maps): overlap, mid-page, tiny, partial-page islands,
+  ACPI/NVS/bad/unknown, duplicates/shuffled, around 4 GiB, near a 36-bit
+  limit, arithmetic overflow and semantic rounding, reserved-vs-ACPI
+  overlap, sparse high RAM (256 GiB and 65 TiB), zone exhaustion,
+  contiguous edge cases (272 MiB across 4 GiB, no-cross, min address,
+  fragmentation, 10 invalid requests), direct-map plan over holes and the
+  kernel image with a capacity clamp, a 64 GiB region with a bad frame.
 
-`tools/test-memory-modern.py` checks all of this at 128 MiB and 5 GiB
-(qemu64, 40-bit MAXPHYADDR), 5 GiB with a 36-bit MAXPHYADDR (as on the
-i5-2520M) and 8 GiB with 1 GiB pages by default (12 GiB and 16 GiB were also
-run); guests >= 4 GiB use a
-`reserve=off` memory backend so the host only commits touched pages.
+`tools/test-memory-modern.py` defaults: 128 MiB, 5 GiB (40-bit), 5 GiB
+36-bit, 5 GiB 39-bit, 8 GiB with the 1 GiB-page flag (detected, unused).
+Guests >= 4 GiB use a `reserve=off` memory backend. 12 GiB and 16 GiB were
+also run on the unamended build.
 
 ### Remaining limitations
 
 - Direct map and allocator limited to 512 GiB (one P4 slot).
 - Early (pre-switch) allocations limited to the low 1 GiB window.
-- Single CPU: no TLB shootdown for reclaimed tables or MMIO unmaps.
-- MTRRs are read neither nor changed; PAT types combine with firmware MTRRs.
-- No NUMA, no memory hotplug, no ACPI-reclaimable reuse.
-- Contiguous search is a linear first-fit (fine for driver init, not hot paths).
-- QEMU verifies mapping configuration, not cache timing; real hardware has
-  not run PDX-008M.
+- Single CPU: shootdown abstraction only; held-lock set global.
+- MTRRs neither read nor changed; PAT types combine with firmware MTRRs.
+- No NUMA, hotplug, ACPI reclaim, IOMMU; no real DMA or PCI device yet
+  (DMA/MMIO contracts tested synthetically and with the IOAPIC register).
+- Contiguous search is linear first-fit.
+- QEMU verifies configuration, not cache timing; no hardware run yet.
 
 ## Security invariants
 

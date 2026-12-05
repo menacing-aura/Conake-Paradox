@@ -14,7 +14,8 @@ Guests of 4 GiB and more use a memory backend with reserve=off so the host
 does not have to commit the whole guest (only touched pages use host RAM).
 
 Default configurations: 128 MiB and 5 GiB (qemu64, 40-bit MAXPHYADDR),
-5 GiB with a 36-bit MAXPHYADDR (like the i5-2520M), 8 GiB with 1 GiB pages.
+5 GiB with 36-bit (like the i5-2520M) and 39-bit MAXPHYADDR, 8 GiB with the
+1 GiB-page CPU flag (detected, deliberately unused).
 Extra: --memory MiB[:cpu] (repeatable), e.g. 16384:qemu64,+pdpe1gb.
 """
 
@@ -35,7 +36,9 @@ spec.loader.exec_module(pdx003)
 
 MARKERS = [
     r"cpu: MAXPHYADDR=\d+ bits \(cpuid 0x80000008\), linear=48 bits, nx=true 1g-pages=(true|false) pat=true pge=true la57=false \(4-level paging kept\)",
+    r"memory: firmware map: 0 overflowing usable entries rejected; usable rounded inward, non-usable outward; precedence bad > ACPI NVS > reserved/unknown > kernel/boot/metadata > ACPI reclaimable > usable",
     r"memory: allocatable frames=\d+ \(\d+ KiB\) unmanaged-usable=0 KiB",
+    r"memory: AP trampoline page reserved at 0x[0-9a-f]+ \(future SMP; not allocatable\)",
     r"memory: allocator: per-segment bitmaps, \d+ segments, metadata \d+ KiB \(\d+ words\) at 0x[0-9a-f]+ \(reserved as frame-bitmap\), managed limit 0x[0-9a-f]+, highest managed frame end 0x[0-9a-f]+",
     r"memory: zones: DMA \d+ KiB, DMA32 \d+ KiB, Normal \d+ KiB",
     r"memory: paging cr3=0x[0-9a-f]+ nx=true wp=true pat=true \(0x0007010600070406\)",
@@ -44,39 +47,52 @@ MARKERS = [
     r"memory test: drain: all frames unique \(ascending per zone\), highest frame end 0x[0-9a-f]+, zone counts and metadata consistent",
     r"memory test: test consumed \d+ frames at peak, 1 retained as page tables \(P3 kept, emptied P2/P1 reclaimed\)",
     r"memory test: PASS",
-    r"address space: kernel root 0x[0-9a-f]+; direct map 0xffff800000000000 for RAM below \d+ MiB \(\d+ x 1 GiB, \d+ x 2 MiB, \d+ x 4 KiB\)[^\n]*",
+    r"address space: kernel root 0x[0-9a-f]+; direct map 0xffff800000000000 for RAM below \d+ MiB \(\d+ x 2 MiB, \d+ x 4 KiB\)[^\n]*",
     r"address space test: PASS",
     r"memory modern: cpu decoder: .*: PASS",
-    r"memory modern: PAT: IA32_PAT=0x0007010600070406 .*direct map \+ kernel WB, VGA UC: PASS",
+    r"memory modern: PAT: IA32_PAT=0x0007010600070406 \(WB at index 0, UC at 3, WC at 5; WT not exposed\); WB/UC/WC: 4 KiB PAT bit 7, 2 MiB PAT bit 12 \(PS untouched\), round-trip; WC->UC fallback without PAT; direct map \+ kernel WB, VGA UC: PASS",
     r"memory modern: above 4 GiB: .*: (PASS|SKIPPED)",
     r"memory modern: zones: .*: PASS",
     r"memory modern: contiguous: .*: PASS",
-    r"memory modern: page tables: 64 map/unmap rounds in fresh GiBs, 128 emptied P2/P1 tables reclaimed, free frames back to baseline .*: PASS",
-    r"memory modern: MMIO: IOAPIC page UC at 0xffffc08000000010 \(supervisor, NX, offset kept\), 3-page WC mapping, unmapped on drop; .*: PASS",
-    r"memory modern: audit: \d+ kernel leaves: no W\+X, no USER, \d+ non-WB leaves none aliasing RAM; direct map \d+ x 1 GiB \+ \d+ x 2 MiB \+ \d+ x 4 KiB, every page wholly RAM, WB: PASS",
+    r"memory modern: page tables: 64 map/unmap rounds in fresh GiBs, 128 emptied P2/P1 tables unlinked -> INVLPG -> freed \(128 freed strictly after invalidation, via tlb::Gather\), free frames back to baseline .*: PASS",
+    r"memory modern: MMIO: owned MmioMapping, volatile raw-pointer accessors \(IOAPIC version 0x[0-9a-f]+, \d+ redirection entries\), .*registry: WC over UC rejected, same-type twin refcounted; .*: PASS",
+    r"memory modern: DMA contract \(synthetic, no device\): .*: PASS",
+    r"memory modern: audit: \d+ kernel leaves: no W\+X, no USER, \d+ non-WB leaves each matching its memory-type reservation and none aliasing RAM; direct map \d+ x 2 MiB \+ \d+ x 4 KiB \(no 1 GiB\), every page supervisor, NX, WB, wholly RAM; \d+ kernel text/rodata aliases all 4 KiB read-only: PASS",
     r"memory modern: holes: \d+ gaps/reserved ranges below the direct-map limit 0x[0-9a-f]+, \d+ probes, none mapped: PASS",
+    r"memory modern: ceiling: PMM managed limit = direct-map capacity 0x[0-9a-f]+ .*AP trampoline page 0x[0-9a-f]+ reserved below 1 MiB: PASS",
     r"memory torture: overlap: .*: PASS",
     r"memory torture: mid-page: .*: PASS",
     r"memory torture: tiny: .*: PASS",
+    r"memory torture: islands: .*: PASS",
     r"memory torture: firmware-kinds: .*: PASS",
     r"memory torture: shuffled-duplicates: .*: PASS",
     r"memory torture: around-4g: .*: PASS",
     r"memory torture: near-maxphyaddr: .*: PASS",
     r"memory torture: arithmetic: .*: PASS",
+    r"memory torture: acpi-overlap: .*: PASS",
+    r"memory torture: sparse-high: .*reported unmanaged and never allocated.*: PASS",
     r"memory torture: zones: .*: PASS",
     r"memory torture: contiguous: 272 MiB run 0xff000000\.\.0x110000000 across 4 GiB .*: PASS",
     r"memory torture: direct-map-hole: .*: PASS",
     r"memory torture: huge-region: .*: PASS",
     r"memory torture: PASS \(\d+ synthetic maps, \d+ frames drained\)",
     r"memory modern: highest frame allocated since boot ends at 0x[0-9a-f]+; allocator metadata consistent",
+    r"memory modern: lock order MmioWindow -> MemTypes -> PageTables -> Frames .*: PASS",
     r"memory modern: PASS",
     r"checkpoint 9/9: Paradox Shell: pid \d+",
 ]
 
 
-# 36-bit MAXPHYADDR matches the reference i5-2520M; 1 GiB pages on the
-# 8 GiB guest exercise the giant-page direct map.
-DEFAULTS = ["128", "5120", "5120:qemu64,phys-bits=36", "8192:qemu64,+pdpe1gb"]
+# 36-bit MAXPHYADDR matches the reference i5-2520M; 39 bits is another
+# real width; the 8 GiB guest advertises 1 GiB pages, which must be detected
+# but not used (deferred).
+DEFAULTS = [
+    "128",
+    "5120",
+    "5120:qemu64,phys-bits=36",
+    "5120:qemu64,phys-bits=39",
+    "8192:qemu64,+pdpe1gb",
+]
 
 
 def expect(monitor, serial, position, pattern):
@@ -100,11 +116,12 @@ def check(monitor, serial, ram_mib, cpu):
     normal_kib = number(r"memory: zones: DMA \d+ KiB, DMA32 \d+ KiB, Normal (\d+) KiB", log)
     drained_end = number(r"drain: all frames unique \(ascending per zone\), highest frame end (0x[0-9a-f]+)", log, 16)
     highest = number(r"highest frame allocated since boot ends at (0x[0-9a-f]+)", log, 16)
-    giant = number(r"memory modern: audit: .*direct map (\d+) x 1 GiB", log)
+    giant = 0  # 1 GiB direct-map pages are deferred; the audit fails on any
     summary = {
         "normal_mib": normal_kib // 1024,
         "highest_allocated": hex(highest),
         "giant_pages": giant,
+        "trampoline": hex(number(r"AP trampoline page reserved at (0x[0-9a-f]+)", log, 16)),
         "maxphyaddr": number(r"cpu: MAXPHYADDR=(\d+) bits", log),
     }
     limit = number(r"managed limit (0x[0-9a-f]+)", log, 16)
@@ -125,10 +142,8 @@ def check(monitor, serial, ram_mib, cpu):
         summary["above_4g_frame"] = hex(frame)
     elif normal_kib != 0:
         raise RuntimeError(f"-m {ram_mib}M reports a Normal zone")
-    if "pdpe1gb" in cpu and ram_mib >= 5120 and giant == 0:
-        raise RuntimeError("1 GiB pages supported but none used")
-    if "pdpe1gb" not in cpu and giant != 0:
-        raise RuntimeError("1 GiB pages used without CPU support")
+    if "1g-pages=true" not in log and "pdpe1gb" in cpu:
+        raise RuntimeError("CPU 1 GiB-page capability not detected")
     pdx003.wait_for_halt(monitor, interrupts_enabled=True)
     return summary
 

@@ -18,13 +18,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::x86_64 as arch;
 use crate::boot::multiboot2::{self, BootInfoError};
 use crate::serial::{self, Serial};
-use crate::sync::IrqLock;
+use crate::sync::{IrqLock, LockLevel, OrderedLock};
 use frame::{
     ContiguousError, FrameAllocator, FrameStats, Metadata, PhysFrame, PhysRange, Zone, FRAME_SIZE,
 };
 use map::{MapError, MemoryMap, RegionKind, RegionList};
 
 pub mod kspace;
+pub mod memtype;
 pub mod mmio;
 pub mod modern;
 pub mod torture;
@@ -61,8 +62,16 @@ pub fn phys_to_virt(phys: u64, len: u64) -> Option<*mut u8> {
     (end <= limit).then(|| (offset + phys) as *mut u8)
 }
 
-static FRAMES: IrqLock<FrameAllocator> = IrqLock::new(FrameAllocator::new());
+/// Level `Frames` (innermost) in the PDX-008M memory lock order.
+static FRAMES: OrderedLock<FrameAllocator> =
+    OrderedLock::new(LockLevel::Frames, FrameAllocator::new());
 static BOOT_INFO_START: AtomicU64 = AtomicU64::new(0);
+static AP_TRAMPOLINE: AtomicU64 = AtomicU64::new(0);
+
+/// PDX-008M: the low page reserved for future AP startup (0 if none found).
+pub fn ap_trampoline_page() -> u64 {
+    AP_TRAMPOLINE.load(Ordering::Relaxed)
+}
 static BOOT_INFO_END: AtomicU64 = AtomicU64::new(0);
 
 /// Physical range of the boot-information structure (reserved while needed).
@@ -101,21 +110,63 @@ pub fn allocate_from_zone(zone: Zone) -> Option<PhysFrame> {
     Some(frame)
 }
 
-/// `count` contiguous frames, `alignment`-aligned, ending at or below
-/// `max_phys`; all or nothing. Kernel-only (never reachable from ring 3).
-pub fn allocate_contiguous(
-    count: u64,
-    alignment: u64,
-    max_phys: u64,
-) -> Result<PhysRange, ContiguousError> {
-    FRAMES
-        .lock()
-        .allocate_contiguous(count, alignment, max_phys.min(phys_window().1))
+/// PDX-008M: an owned run of physically contiguous frames (not `Copy`, not
+/// `Clone`). Dropping it returns every frame to the allocator; there is no
+/// way to free part of it or to free it twice. Kernel-only.
+#[derive(Debug)]
+pub struct ContiguousFrames {
+    range: PhysRange,
 }
 
-/// Return a range from [`allocate_contiguous`] (validated first; all or nothing).
-pub fn free_contiguous(range: PhysRange) -> Result<(), frame::FreeError> {
-    FRAMES.lock().free_contiguous(range)
+impl ContiguousFrames {
+    pub fn start(&self) -> u64 {
+        self.range.start
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.range.frames
+    }
+
+    pub fn end(&self) -> u64 {
+        self.range.end()
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.range.frames * FRAME_SIZE
+    }
+
+    /// Kernel pointer to the run through the direct map.
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        phys_to_virt(self.range.start, self.bytes()).expect("contiguous run in the direct map")
+    }
+}
+
+impl Drop for ContiguousFrames {
+    fn drop(&mut self) {
+        FRAMES
+            .lock()
+            .free_contiguous(self.range)
+            .expect("freeing an owned contiguous run");
+    }
+}
+
+/// Contiguous frames per `request` (count, alignment, min/max physical
+/// address, no-cross boundary); all or nothing. Reachable through the
+/// current physical window. Kernel-only (never reachable from ring 3).
+pub fn allocate_contiguous(
+    request: frame::ContiguousRequest,
+) -> Result<ContiguousFrames, ContiguousError> {
+    let request = request.below(request.max_phys.min(phys_window().1));
+    let range = FRAMES.lock().allocate_contiguous(request)?;
+    Ok(ContiguousFrames { range })
+}
+
+/// True when the whole page at `phys` is RAM (`RegionKind::is_ram`).
+pub fn is_ram_page(phys: u64) -> bool {
+    match phys.checked_add(FRAME_SIZE) {
+        Some(end) => FRAMES.lock().map().is_ram_range(phys, end),
+        None => false,
+    }
 }
 
 /// Return a frame obtained from [`allocate_frame`].
@@ -240,6 +291,11 @@ pub fn init(magic: u32, info: u32) -> Result<MemorySummary, InitError> {
         "[paradox] memory: multiboot2 info {:#x}-{:#x}, {} firmware entries",
         boot.boot_info.0, boot.boot_info.1, boot.firmware_entries
     );
+    let _ = writeln!(
+        Serial,
+        "[paradox] memory: firmware map: {} overflowing usable entries rejected; usable rounded inward, non-usable outward; precedence bad > ACPI NVS > reserved/unknown > kernel/boot/metadata > ACPI reclaimable > usable",
+        boot.rejected_entries
+    );
 
     BOOT_INFO_START.store(boot.boot_info.0, Ordering::Relaxed);
     BOOT_INFO_END.store(boot.boot_info.1, Ordering::Relaxed);
@@ -256,6 +312,24 @@ pub fn init(magic: u32, info: u32) -> Result<MemorySummary, InitError> {
     let mut inputs = RegionList::new();
     for region in boot.firmware.as_slice() {
         inputs.push(region.start, region.end, region.kind)?;
+    }
+    // PDX-008M: keep one firmware-usable page below 1 MiB (not frame 0, not
+    // the EBDA/VGA area) for future SMP AP startup. Not allocatable.
+    let trampoline = boot
+        .firmware
+        .as_slice()
+        .iter()
+        .filter(|region| region.kind == RegionKind::Usable)
+        .filter_map(|region| {
+            let end = region.end.min(0x9_f000) & !(FRAME_SIZE - 1);
+            let start = region.start.max(0x1000).next_multiple_of(FRAME_SIZE);
+            (end > start).then_some(end - FRAME_SIZE)
+        })
+        .filter(|&page| page + FRAME_SIZE <= boot.boot_info.0 || page >= boot.boot_info.1)
+        .max();
+    if let Some(page) = trampoline {
+        inputs.push(page, page + FRAME_SIZE, RegionKind::ApTrampoline)?;
+        AP_TRAMPOLINE.store(page, Ordering::Relaxed);
     }
     // Everything the kernel must never hand out. Overlays are frame-rounded
     // outward so partial frames are withheld too.
@@ -327,6 +401,11 @@ pub fn init(magic: u32, info: u32) -> Result<MemorySummary, InitError> {
         stats.allocatable,
         stats.allocatable as u64 * FRAME_SIZE / 1024,
         stats.unmanaged_usable_bytes / 1024
+    );
+    let _ = writeln!(
+        Serial,
+        "[paradox] memory: AP trampoline page reserved at {:#x} (future SMP; not allocatable)",
+        ap_trampoline_page()
     );
     if stats.unmanaged_usable_bytes > 0 {
         let _ = writeln!(

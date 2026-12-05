@@ -132,8 +132,58 @@ pub enum ContiguousError {
     /// Alignment is not a power of two of at least 4 KiB, or larger than the
     /// managed physical range.
     BadAlignment,
+    /// Boundary is not a power of two, or smaller than the request.
+    BadBoundary,
+    /// `min_phys` >= `max_phys`.
+    BadRange,
     /// No suitable free run exists (nothing was allocated).
     NoSpace,
+}
+
+/// PDX-008M: constraints for a physically contiguous allocation, shaped for
+/// future device DMA (no IOMMU): every frame in `[min_phys, max_phys)`,
+/// start aligned to `alignment`, and the run never crosses a multiple of
+/// `boundary` (0 = no boundary).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ContiguousRequest {
+    pub frames: u64,
+    pub alignment: u64,
+    pub min_phys: u64,
+    pub max_phys: u64,
+    pub boundary: u64,
+}
+
+impl ContiguousRequest {
+    /// `frames` frames, 4 KiB aligned, anywhere, no boundary.
+    pub const fn new(frames: u64) -> Self {
+        Self {
+            frames,
+            alignment: FRAME_SIZE,
+            min_phys: 0,
+            max_phys: u64::MAX,
+            boundary: 0,
+        }
+    }
+
+    pub const fn align(mut self, alignment: u64) -> Self {
+        self.alignment = alignment;
+        self
+    }
+
+    pub const fn below(mut self, max_phys: u64) -> Self {
+        self.max_phys = max_phys;
+        self
+    }
+
+    pub const fn above(mut self, min_phys: u64) -> Self {
+        self.min_phys = min_phys;
+        self
+    }
+
+    pub const fn no_cross(mut self, boundary: u64) -> Self {
+        self.boundary = boundary;
+        self
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -582,16 +632,15 @@ impl FrameAllocator {
         Ok(())
     }
 
-    /// Allocate `count` physically contiguous frames whose start is a
-    /// multiple of `alignment` and whose end is at or below `max_phys`.
-    /// All or nothing. Without a DMA32-or-lower limit, Normal memory is
-    /// preferred, then DMA32, then DMA.
+    /// Allocate physically contiguous frames per `request`. All or nothing.
+    /// Without a DMA32-or-lower `max_phys`, Normal memory is preferred, then
+    /// DMA32, then DMA.
     pub fn allocate_contiguous(
         &mut self,
-        count: u64,
-        alignment: u64,
-        max_phys: u64,
+        request: ContiguousRequest,
     ) -> Result<PhysRange, ContiguousError> {
+        let count = request.frames;
+        let alignment = request.alignment;
         let bytes = count
             .checked_mul(FRAME_SIZE)
             .filter(|&bytes| count > 0 && bytes <= self.managed_limit)
@@ -602,12 +651,21 @@ impl FrameAllocator {
         {
             return Err(ContiguousError::BadAlignment);
         }
-        let limit = max_phys.min(self.managed_limit);
+        if request.boundary != 0
+            && (!request.boundary.is_power_of_two() || request.boundary < bytes)
+        {
+            return Err(ContiguousError::BadBoundary);
+        }
+        let limit = request.max_phys.min(self.managed_limit);
+        if request.min_phys >= limit {
+            return Err(ContiguousError::BadRange);
+        }
         if bytes > self.free as u64 * FRAME_SIZE {
             return Err(ContiguousError::NoSpace);
         }
         for floor in [DMA32_LIMIT, DMA_LIMIT, 0] {
-            if let Some(start) = self.find_run(bytes, alignment, floor, limit) {
+            let floor = floor.max(request.min_phys);
+            if let Some(start) = self.find_run(bytes, alignment, request.boundary, floor, limit) {
                 let mut segment = self.segment_of(start).expect("run start is managed");
                 let mut address = start;
                 while address < start + bytes {
@@ -629,7 +687,14 @@ impl FrameAllocator {
 
     /// First aligned run of `bytes` free frames inside [floor, limit) that
     /// stays within physically adjacent segments.
-    fn find_run(&self, bytes: u64, alignment: u64, floor: u64, limit: u64) -> Option<u64> {
+    fn find_run(
+        &self,
+        bytes: u64,
+        alignment: u64,
+        boundary: u64,
+        floor: u64,
+        limit: u64,
+    ) -> Option<u64> {
         let mut first = 0;
         while first < self.count {
             // Extend over physically adjacent segments (a zone split).
@@ -647,6 +712,14 @@ impl FrameAllocator {
                 .checked_add(bytes)
                 .is_some_and(|end| end <= run_end)
             {
+                // No-cross: move to the next boundary if the run would span one.
+                if boundary != 0 && candidate / boundary != (candidate + bytes - 1) / boundary {
+                    candidate = (candidate / boundary + 1)
+                        .checked_mul(boundary)?
+                        .checked_next_multiple_of(alignment)?;
+                    segment = first;
+                    continue;
+                }
                 // Find the first non-free frame in [candidate, candidate+bytes).
                 let mut blocked = None;
                 let mut address = candidate;
@@ -801,6 +874,14 @@ impl FrameAllocator {
             return Err("pool counts disagree");
         }
         Ok(())
+    }
+
+    /// Bitmap words the segments actually use (metadata proportional to
+    /// managed RAM, independent of the highest physical address).
+    pub fn metadata_words_used(&self) -> usize {
+        self.segments[..self.count]
+            .last()
+            .map_or(0, |seg| seg.word + seg.words())
     }
 
     /// Bitmap words in use (for reporting metadata scaling).

@@ -11,6 +11,7 @@ pub mod platform;
 pub mod port;
 pub mod power;
 mod ps2;
+pub mod tlb;
 
 pub use interrupts::InterruptFrame;
 

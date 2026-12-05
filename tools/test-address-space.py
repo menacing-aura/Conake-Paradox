@@ -39,7 +39,7 @@ def check_normal(monitor, serial, ram_mib):
     position = expect(monitor, serial, position, r"address space: kernel root [^\n]*\n")
     match = re.search(
         r"^\[paradox\] address space: kernel root 0x[0-9a-f]+; direct map 0xffff800000000000 "
-        r"for RAM below (\d+) MiB \(\d+ x 1 GiB, (\d+) x 2 MiB, (\d+) x 4 KiB\); image phys (0x[0-9a-f]+)-(0x[0-9a-f]+) "
+        r"for RAM below (\d+) MiB \((\d+) x 2 MiB, (\d+) x 4 KiB\); image phys (0x[0-9a-f]+)-(0x[0-9a-f]+) "
         r"at 0xffffffff80100000 \((\d+) pages\); lower half empty; VGA window 0xffffc00040000000$",
         pdx003.serial_log(serial),
         re.MULTILINE,

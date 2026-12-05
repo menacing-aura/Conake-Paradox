@@ -14,7 +14,7 @@ use core::ops::BitOr;
 
 use super::frame::{PhysFrame, FRAME_SIZE};
 use crate::arch::x86_64::paging;
-use crate::sync::IrqLock;
+use crate::sync::{LockLevel, OrderedLock};
 
 pub const PAGE_SIZE: u64 = 4096;
 
@@ -30,11 +30,9 @@ pub const BOOTSTRAP_IDENTITY_END: u64 = 1 << 30;
 pub enum MemoryType {
     /// Normal RAM. The default.
     WriteBack,
-    /// Write-through (cached reads, writes go to memory).
-    WriteThrough,
     /// Strong uncacheable: device MMIO, VGA.
     Uncached,
-    /// Write-combining: future framebuffers.
+    /// Write-combining: future framebuffers. Falls back to UC without PAT.
     WriteCombining,
 }
 
@@ -42,7 +40,6 @@ impl MemoryType {
     pub const fn name(self) -> &'static str {
         match self {
             Self::WriteBack => "WB",
-            Self::WriteThrough => "WT",
             Self::Uncached => "UC",
             Self::WriteCombining => "WC",
         }
@@ -51,9 +48,8 @@ impl MemoryType {
     const fn bits(self) -> u8 {
         match self {
             Self::WriteBack => 0,
-            Self::WriteThrough => 1,
-            Self::Uncached => 2,
-            Self::WriteCombining => 3,
+            Self::Uncached => 1,
+            Self::WriteCombining => 2,
         }
     }
 }
@@ -90,8 +86,7 @@ impl PageFlags {
     pub const fn memory_type(self) -> MemoryType {
         match (self.0 & Self::TYPE_MASK) >> Self::TYPE_SHIFT {
             0 => MemoryType::WriteBack,
-            1 => MemoryType::WriteThrough,
-            2 => MemoryType::Uncached,
+            1 => MemoryType::Uncached,
             _ => MemoryType::WriteCombining,
         }
     }
@@ -163,11 +158,13 @@ pub enum MapError {
     NoExecuteUnsupported,
     /// PDX-008M: the physical address is beyond the CPU's MAXPHYADDR.
     PhysicalOutOfRange,
-    /// PDX-008M: the memory type needs PAT and the CPU has none.
-    MemoryTypeUnsupported,
-    /// PDX-008M: a non-write-back mapping of RAM that the direct map
-    /// already maps write-back (incompatible cache alias).
+    /// PDX-008M: the mapping would give a physical page a second, different
+    /// memory type (rejected by the memory-type registry), or a non-WB type
+    /// was requested outside `mmio::map_mmio`.
     CacheAlias,
+    /// PDX-008M: `map_page` maps RAM frames only; device memory uses
+    /// `mmio::map_mmio`.
+    NotRam,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,11 +177,12 @@ pub enum UnmapError {
 }
 
 /// Serializes every page-table modification on the active address space.
-static PAGE_TABLE_LOCK: IrqLock<()> = IrqLock::new(());
+/// Level `PageTables` in the PDX-008M memory lock order (`sync::LockLevel`).
+static PAGE_TABLE_LOCK: OrderedLock<()> = OrderedLock::new(LockLevel::PageTables, ());
 
 /// For the PDX-008H kernel address-space switch, which edits low kernel
 /// mappings that `map_page`/`unmap_page` deliberately refuse.
-pub(crate) fn lock_page_tables() -> crate::sync::IrqLockGuard<'static, ()> {
+pub(crate) fn lock_page_tables() -> crate::sync::OrderedGuard<'static, ()> {
     PAGE_TABLE_LOCK.lock()
 }
 
@@ -215,10 +213,22 @@ pub fn map_page(
     if flags.contains(PageFlags::WRITABLE) && flags.contains(PageFlags::EXECUTABLE) {
         return Err(MapError::WritableExecutable);
     }
-    // PDX-008M cache-alias rule: RAM is direct-mapped write-back, so a
-    // second mapping of a RAM frame must be write-back too.
-    if flags.memory_type() != MemoryType::WriteBack && super::is_ram(frame.start(), FRAME_SIZE) {
+    // PDX-008M: non-write-back memory is mapped only through
+    // `mmio::map_mmio`, which reserves the physical range in the memory-type
+    // registry first. Here only write-back is accepted, and a frame the
+    // registry holds as UC/WC (MMIO, VGA) cannot get a WB alias.
+    // Only RAM frames are mapped here (device memory goes through MMIO).
+    let mmio = super::mmio::MMIO_BASE..super::mmio::MMIO_BASE + super::mmio::MMIO_SIZE;
+    if mmio.contains(&virt) {
+        return Err(MapError::ProtectedRange);
+    }
+    if flags.memory_type() != MemoryType::WriteBack
+        || super::memtype::conflicts(frame.start(), FRAME_SIZE, MemoryType::WriteBack)
+    {
         return Err(MapError::CacheAlias);
+    }
+    if !super::is_ram_page(frame.start()) {
+        return Err(MapError::NotRam);
     }
     let _guard = PAGE_TABLE_LOCK.lock();
     // SAFETY: the lock serializes page-table writers; protected ranges that
@@ -241,6 +251,26 @@ pub fn unmap_page(virt: u64) -> Result<PhysFrame, UnmapError> {
     let _guard = PAGE_TABLE_LOCK.lock();
     // SAFETY: as in `map_page`.
     unsafe { paging::unmap_4k(virt) }
+}
+
+/// PDX-008M: map one MMIO page (only `mmio::map_mmio`, after it reserved
+/// the physical range's memory type). Supervisor, NX, non-WB, inside the
+/// MMIO window only.
+pub(crate) fn map_mmio_page(virt: u64, frame: PhysFrame, flags: PageFlags) -> Result<(), MapError> {
+    let window = super::mmio::MMIO_BASE..super::mmio::MMIO_BASE + super::mmio::MMIO_SIZE;
+    if !window.contains(&virt)
+        || flags.contains(PageFlags::USER)
+        || flags.contains(PageFlags::EXECUTABLE)
+        || flags.memory_type() == MemoryType::WriteBack
+    {
+        return Err(MapError::ProtectedRange);
+    }
+    if !virt.is_multiple_of(PAGE_SIZE) {
+        return Err(MapError::Misaligned);
+    }
+    let _guard = PAGE_TABLE_LOCK.lock();
+    // SAFETY: the page-table lock is held and the address is in the MMIO window.
+    unsafe { paging::map_4k(virt, frame, flags, MapMode::FailIfMapped) }
 }
 
 /// Walk the active page tables for `virt`.

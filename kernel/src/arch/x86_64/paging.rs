@@ -60,6 +60,25 @@ static PAT_ENABLED: AtomicBool = AtomicBool::new(false);
 const EFER_MSR: u32 = 0xc000_0080;
 const EFER_NXE: u64 = 1 << 11;
 const CR0_WP: u64 = 1 << 16;
+const CR0_CD: u64 = 1 << 30;
+const CR4_PGE: u64 = 1 << 7;
+
+/// Flush every TLB entry, global ones included (toggle CR4.PGE when set,
+/// otherwise reload CR3).
+unsafe fn flush_all_tlb() {
+    unsafe {
+        let cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        if cr4 & CR4_PGE != 0 {
+            asm!("mov cr4, {}", in(reg) cr4 & !CR4_PGE, options(nostack, preserves_flags));
+            asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+        } else {
+            let cr3: u64;
+            asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+            asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+        }
+    }
+}
 
 static NX_ENABLED: AtomicBool = AtomicBool::new(false);
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -91,17 +110,26 @@ pub unsafe fn init(caps: super::cpu::CpuCaps) -> PagingFeatures {
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
         asm!("mov cr0, {}", in(reg) cr0 | CR0_WP, options(nostack, preserves_flags));
     }
-    // PDX-008M: program PAT. Only entries 4-7 change, and nothing maps with
-    // PAT=1 yet, so no live translation changes type; caches and TLBs are
-    // flushed around the write as the SDM recommends.
+    // PDX-008M: program PAT with the SDM sequence for changing memory
+    // types: interrupts off, CR0.CD=1 (no new cache fills), WBINVD, write
+    // IA32_PAT, WBINVD, flush the TLB (CR3 reload; global pages too by
+    // toggling CR4.PGE), CR0.CD=0. Only entries 4-7 change and nothing maps
+    // with PAT=1 yet. Without PAT the power-on PCD/PWT meanings stay and WC
+    // requests fall back to UC (`effective_type`).
     let pat = caps.pat;
     if pat {
+        let interrupts = super::disable_interrupts_saved();
         unsafe {
+            let cr0: u64;
+            asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+            asm!("mov cr0, {}", in(reg) cr0 | CR0_CD, options(nostack, preserves_flags));
             asm!("wbinvd", options(nostack, preserves_flags));
             wrmsr(PAT_MSR, PAT_VALUE);
             asm!("wbinvd", options(nostack, preserves_flags));
+            flush_all_tlb();
+            asm!("mov cr0, {}", in(reg) cr0 & !CR0_CD, options(nostack, preserves_flags));
         }
-        switch_root(active_root());
+        super::restore_interrupts(interrupts);
         PAT_ENABLED.store(true, Ordering::Relaxed);
     }
     PagingFeatures {
@@ -121,24 +149,39 @@ pub fn pat_msr() -> u64 {
     }
 }
 
-/// Cache-control bits for `kind` in a leaf of `size`.
-fn type_bits(kind: MemoryType, size: PageSize) -> Result<u64, MapError> {
+/// The type a request actually gets: WC needs PAT and falls back to UC
+/// (the safe direction: never cached) when the CPU has none.
+pub fn effective_type(kind: MemoryType) -> MemoryType {
+    if kind == MemoryType::WriteCombining && !PAT_ENABLED.load(Ordering::Relaxed) {
+        MemoryType::Uncached
+    } else {
+        kind
+    }
+}
+
+/// Cache-control bits for `kind` in a leaf of `size`. The PAT index bit is
+/// bit 7 (`PAT_4K`) in a 4 KiB PTE and bit 12 (`PAT_LARGE`) in a 2 MiB
+/// entry, where bit 7 is PS; the two are never interchangeable.
+fn type_bits_with(kind: MemoryType, size: PageSize, pat_enabled: bool) -> u64 {
     let pat = if size == PageSize::Size4K {
         PAT_4K
     } else {
         PAT_LARGE
     };
-    Ok(match kind {
+    match kind {
         MemoryType::WriteBack => 0,
-        MemoryType::WriteThrough => WRITE_THROUGH,
         MemoryType::Uncached => NO_CACHE | WRITE_THROUGH,
-        MemoryType::WriteCombining => {
-            if !PAT_ENABLED.load(Ordering::Relaxed) {
-                return Err(MapError::MemoryTypeUnsupported);
-            }
-            pat | WRITE_THROUGH
-        }
-    })
+        MemoryType::WriteCombining if pat_enabled => pat | WRITE_THROUGH,
+        MemoryType::WriteCombining => NO_CACHE | WRITE_THROUGH, // UC fallback
+    }
+}
+
+fn type_bits(kind: MemoryType, size: PageSize) -> Result<u64, MapError> {
+    Ok(type_bits_with(
+        kind,
+        size,
+        PAT_ENABLED.load(Ordering::Relaxed),
+    ))
 }
 
 /// Memory type of a leaf entry of `size`, decoded through [`PAT_VALUE`].
@@ -158,9 +201,10 @@ fn decode_type(entry: u64, size: PageSize) -> MemoryType {
     };
     match (value >> (index * 8)) & 0xff {
         0x06 => MemoryType::WriteBack,
-        0x04 => MemoryType::WriteThrough,
         0x01 => MemoryType::WriteCombining,
-        _ => MemoryType::Uncached, // UC (0x00) and UC- (0x07)
+        // UC (0x00), UC- (0x07), and WT (0x04), which Paradox never maps
+        // (not exposed); all are reported as not write-back.
+        _ => MemoryType::Uncached,
     }
 }
 
@@ -236,23 +280,6 @@ pub(crate) unsafe fn map_2m_into(
     unsafe { map_large_into(root, virt, phys, flags, PageSize::Size2M) }
 }
 
-/// PDX-008M: install a 1 GiB leaf in an unpublished root (direct map).
-/// Fails with `HugePageConflict` when the CPU has no 1 GiB pages.
-///
-/// # Safety
-/// As for [`map_4k_into`]; `virt` and `phys` are 1 GiB aligned.
-pub(crate) unsafe fn map_1g_into(
-    root: u64,
-    virt: u64,
-    phys: u64,
-    flags: PageFlags,
-) -> Result<(), MapError> {
-    if !super::cpu::caps().page_1g {
-        return Err(MapError::HugePageConflict);
-    }
-    unsafe { map_large_into(root, virt, phys, flags, PageSize::Size1G) }
-}
-
 unsafe fn map_large_into(
     root: u64,
     virt: u64,
@@ -264,14 +291,16 @@ unsafe fn map_large_into(
         return Err(MapError::Misaligned);
     }
     check_phys(phys + size.bytes() - 1)?;
+    if size != PageSize::Size2M {
+        // 1 GiB direct-map pages are deferred (PDX-008M amendment).
+        return Err(MapError::HugePageConflict);
+    }
     let bits = leaf_bits(flags, size)? | HUGE;
     let [i4, i3, i2, _] = indices(virt);
     let mut allocate = memory::allocate_page_table_frame;
     unsafe {
         let p3 = next_table(table(root).add(i4), false, &mut allocate)?;
-        let entry = if size == PageSize::Size1G {
-            table(p3).add(i3)
-        } else {
+        let entry = {
             let p2 = next_table(table(p3).add(i3), false, &mut allocate)?;
             table(p2).add(i2)
         };
@@ -381,6 +410,11 @@ pub fn kernel_root_phys() -> u64 {
 
 /// Switch the active address space. `root` is a P4 physical address.
 pub fn switch_root(root: u64) {
+    // PDX-008M: CR3 must be a page-aligned root inside MAXPHYADDR.
+    assert!(
+        root & !address_mask() == 0,
+        "CR3 root {root:#x} misaligned or beyond MAXPHYADDR"
+    );
     // SAFETY: all roots published here contain valid supervisor mappings,
     // and CR3 is switched only with interrupts disabled.
     unsafe {
@@ -393,8 +427,7 @@ pub fn switch_root(root: u64) {
 }
 
 fn invalidate(virt: u64) {
-    // SAFETY: INVLPG only drops cached translations for `virt`.
-    unsafe { asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags)) };
+    super::tlb::invalidate_page(virt);
 }
 
 /// Pointer to the page table at physical `phys`, via the physical window.
@@ -771,7 +804,9 @@ pub unsafe fn unmap_4k(virt: u64) -> Result<PhysFrame, UnmapError> {
     // that point at them. Lower-half tables belong to a process address
     // space, which frees them itself.
     if i4 >= ENTRIES / 2 {
-        unsafe { reclaim_empty(&tables, [i2, i3], virt) };
+        let mut gather = super::tlb::Gather::new();
+        unsafe { reclaim_empty(&tables, [i2, i3], virt, &mut gather) };
+        gather.finish();
     }
     PhysFrame::from_start(entry & address_mask()).ok_or(UnmapError::NotMapped)
 }
@@ -793,7 +828,12 @@ fn table_is_empty(phys: u64) -> bool {
 ///
 /// # Safety
 /// Page-table lock held; `tables` is the walk of `virt` in the active root.
-unsafe fn reclaim_empty(tables: &[u64; 4], parents: [usize; 2], virt: u64) {
+unsafe fn reclaim_empty(
+    tables: &[u64; 4],
+    parents: [usize; 2],
+    virt: u64,
+    gather: &mut super::tlb::Gather,
+) {
     // tables[3] = P1 (entry parents[0] of tables[2] = P2),
     // tables[2] = P2 (entry parents[1] of tables[1] = P3).
     for (child, (parent, index)) in [
@@ -801,14 +841,17 @@ unsafe fn reclaim_empty(tables: &[u64; 4], parents: [usize; 2], virt: u64) {
         (tables[2], (tables[1], parents[1])),
     ] {
         if !table_is_empty(child) {
-            return;
+            break;
         }
+        // Unlink and queue; the frame is freed only after the flush below.
         unsafe { table(parent).add(index).write_volatile(0) };
-        // INVLPG also drops paging-structure-cache entries for `virt`.
-        invalidate(virt);
-        let frame = PhysFrame::from_start(child).expect("aligned table");
-        memory::free_frame(frame).expect("freeing a reclaimed page table");
+        gather.defer_free(PhysFrame::from_start(child).expect("aligned table"));
         TABLES_RECLAIMED.fetch_add(1, Ordering::Relaxed);
+    }
+    if !gather.is_empty() {
+        // INVLPG drops the TLB entry and the paging-structure-cache entries
+        // for `virt`, the only address the unlinked P1/P2 served.
+        gather.flush(virt);
     }
 }
 
@@ -948,10 +991,10 @@ pub fn count_tables(root: u64, slots: core::ops::Range<usize>) -> usize {
     count
 }
 
-/// Raw cache-control bits a leaf of `size` would get for `kind`
-/// (PDX-008M self-test of the PAT encoding).
-pub fn encode_type_for_test(kind: MemoryType, size: PageSize) -> Result<u64, MapError> {
-    type_bits(kind, size)
+/// Raw cache-control bits a leaf of `size` would get for `kind`, with or
+/// without PAT (PDX-008M self-test of the encoding and the fallback).
+pub fn encode_type_for_test(kind: MemoryType, size: PageSize, pat_enabled: bool) -> u64 {
+    type_bits_with(kind, size, pat_enabled)
 }
 
 /// Decode raw cache-control bits back to a memory type (self-test).

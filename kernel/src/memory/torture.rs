@@ -18,7 +18,8 @@ use core::alloc::Layout;
 use core::fmt::Write;
 
 use super::frame::{
-    ContiguousError, FrameAllocator, Metadata, PhysFrame, PhysRange, Zone, DMA32_LIMIT, FRAME_SIZE,
+    ContiguousError, ContiguousRequest, FrameAllocator, Metadata, PhysFrame, Zone, DMA32_LIMIT,
+    FRAME_SIZE,
 };
 use super::map::{MapError, RegionKind, RegionList};
 use crate::boot::multiboot2::firmware_region;
@@ -45,36 +46,36 @@ fn report(args: core::fmt::Arguments<'_>) {
     let _ = writeln!(Serial, "[paradox] memory torture: {args}");
 }
 
+/// Shorthand: `count` frames, `alignment`, below `max_phys`.
+fn req(count: u64, alignment: u64, max_phys: u64) -> ContiguousRequest {
+    ContiguousRequest::new(count)
+        .align(alignment)
+        .below(max_phys)
+}
+
 /// Raw firmware entry: (base, length, Multiboot2 type).
 type Entry = (u64, u64, u32);
 
-/// Scratch bitmap storage from the real allocator, reached via the direct map.
+/// Scratch bitmap storage: an owned contiguous run from the real
+/// allocator, reached via the direct map, freed when dropped.
 struct Storage {
-    range: PhysRange,
+    frames: super::ContiguousFrames,
 }
 
 impl Storage {
     fn new(words: u64) -> Self {
-        let frames = (words * 8).div_ceil(FRAME_SIZE);
-        let range = super::allocate_contiguous(frames, FRAME_SIZE, u64::MAX)
+        let count = (words * 8).div_ceil(FRAME_SIZE);
+        let frames = super::allocate_contiguous(ContiguousRequest::new(count))
             .expect("memory torture: no scratch bitmap storage");
-        Self { range }
+        Self { frames }
     }
 
     fn pointer(&self) -> *mut u64 {
-        super::phys_to_virt(self.range.start, self.range.frames * FRAME_SIZE)
-            .expect("scratch bitmap in the direct map")
-            .cast()
+        self.frames.as_mut_ptr().cast()
     }
 
     fn words(&self) -> usize {
-        (self.range.frames * FRAME_SIZE / 8) as usize
-    }
-}
-
-impl Drop for Storage {
-    fn drop(&mut self) {
-        super::free_contiguous(self.range).expect("freeing scratch bitmap");
+        (self.frames.bytes() / 8) as usize
     }
 }
 
@@ -98,8 +99,11 @@ struct Case {
 fn build(case: &Case, storage: &Storage) -> Box<FrameAllocator> {
     let mut inputs = RegionList::new();
     for &(base, length, kind) in case.entries {
-        let (start, end, kind) = firmware_region(base, length, kind, case.phys_limit);
-        inputs.push(start, end, kind).expect("torture input");
+        if let Some((start, end, kind)) = firmware_region(base, length, kind, case.phys_limit) {
+            inputs
+                .push_firmware(start, end, kind)
+                .expect("torture input");
+        }
     }
     let mut frames = new_allocator();
     frames
@@ -123,7 +127,15 @@ fn allowed(case: &Case, frame: u64) -> bool {
     }
     let mut usable = false;
     for &(base, length, kind) in case.entries {
-        let entry_end = base.saturating_add(length);
+        // Overflowing usable entries are rejected; other kinds extend to the end.
+        let entry_end = match base.checked_add(length) {
+            Some(end) => end,
+            None if kind == USABLE => continue,
+            None => u64::MAX,
+        };
+        if length == 0 {
+            continue;
+        }
         if base >= end || entry_end <= frame {
             continue;
         }
@@ -185,7 +197,7 @@ fn exhaust(case: &Case, frames: &mut FrameAllocator) -> (usize, u64) {
     );
     check!(
         case.name,
-        frames.allocate_contiguous(1, FRAME_SIZE, u64::MAX) == Err(ContiguousError::NoSpace),
+        frames.allocate_contiguous(ContiguousRequest::new(1)) == Err(ContiguousError::NoSpace),
         "contiguous allocation after exhaustion"
     );
     frames.check_consistency().unwrap_or_else(|problem| {
@@ -374,7 +386,7 @@ fn huge_region() {
     );
     // A whole aligned GiB in Normal memory, then free it.
     let range = frames
-        .allocate_contiguous(GIB / FRAME_SIZE, GIB, u64::MAX)
+        .allocate_contiguous(ContiguousRequest::new(GIB / FRAME_SIZE).align(GIB))
         .expect("1 GiB contiguous");
     check!(
         case.name,
@@ -384,7 +396,7 @@ fn huge_region() {
     );
     // The next aligned GiB (5..6 GiB) contains the bad frame: skipped.
     let second = frames
-        .allocate_contiguous(GIB / FRAME_SIZE, GIB, u64::MAX)
+        .allocate_contiguous(ContiguousRequest::new(GIB / FRAME_SIZE).align(GIB))
         .expect("second 1 GiB contiguous");
     check!(
         case.name,
@@ -417,26 +429,48 @@ fn arithmetic() {
         list.push(10, 5, RegionKind::Usable) == Err(MapError::InvertedRange),
         "inverted accepted"
     );
-    let (start, end, _) = firmware_region(u64::MAX - 0xfff, 0x10_0000, USABLE, LIMIT_36);
     check!(
         "arithmetic",
-        start == end,
-        "overflowing entry not clipped to empty"
+        firmware_region(u64::MAX - 0xfff, 0x10_0000, USABLE, LIMIT_36).is_none(),
+        "overflowing usable entry accepted"
     );
-    let (start, end, _) = firmware_region(LIMIT_36 - 0x1000, 0x10_0000, USABLE, LIMIT_36);
     check!(
         "arithmetic",
-        end == LIMIT_36 && start == LIMIT_36 - 0x1000,
+        firmware_region(0x10_0000, u64::MAX, RESERVED, LIMIT_36)
+            == Some((0x10_0000, LIMIT_36, RegionKind::Reserved)),
+        "overflowing reserved entry not clipped to the limit"
+    );
+    check!(
+        "arithmetic",
+        firmware_region(LIMIT_36 - 0x1000, 0x10_0000, USABLE, LIMIT_36)
+            == Some((LIMIT_36 - 0x1000, LIMIT_36, RegionKind::Usable)),
         "entry not clipped at MAXPHYADDR"
     );
-    let (_, _, kind) = firmware_region(0, 0x1000, 99, LIMIT_36);
     check!(
         "arithmetic",
-        kind == RegionKind::Unknown,
+        firmware_region(0, 0x1000, 99, LIMIT_36).map(|entry| entry.2) == Some(RegionKind::Unknown),
         "unknown type not Unknown"
     );
+    // Semantic rounding: usable inward, others outward, zero length ignored.
+    let mut list = RegionList::new();
+    list.push_firmware(0x1800, 0x3800, RegionKind::Usable)
+        .expect("push");
+    list.push_firmware(0x5100, 0x5200, RegionKind::Reserved)
+        .expect("push");
+    list.push_firmware(0x7123, 0x7123, RegionKind::Reserved)
+        .expect("push");
+    list.push_firmware(0x9100, 0x9900, RegionKind::Usable)
+        .expect("push");
+    let got = list.as_slice();
+    check!(
+        "arithmetic",
+        got.len() == 2
+            && (got[0].start, got[0].end) == (0x2000, 0x3000)
+            && (got[1].start, got[1].end) == (0x5000, 0x6000),
+        "semantic rounding wrong"
+    );
     report(format_args!(
-        "arithmetic: base+length overflow clipped, inverted and overflowing ranges rejected, MAXPHYADDR clip, unknown type: PASS"
+        "arithmetic: overflowing usable rejected, overflowing reserved clipped to MAXPHYADDR, inverted/overflowing pushes rejected, usable rounds inward, reserved outward, zero-length and sub-page usable dropped, unknown type: PASS"
     ));
 }
 
@@ -553,7 +587,7 @@ fn contiguous() {
     // APIC page has 238 MiB, so 272 MiB at 16 MiB alignment fits only as
     // 0xff000000..0x110000000, across the 4 GiB zone boundary.
     let cross = frames
-        .allocate_contiguous(272 * MIB / FRAME_SIZE, 16 * MIB, u64::MAX)
+        .allocate_contiguous(ContiguousRequest::new(272 * MIB / FRAME_SIZE).align(16 * MIB))
         .expect("run across 4 GiB");
     check!(
         case.name,
@@ -580,7 +614,11 @@ fn contiguous() {
     );
     // DMA32-limited request stays below 4 GiB.
     let dma = frames
-        .allocate_contiguous(16, 64 * 1024, DMA32_LIMIT)
+        .allocate_contiguous(
+            ContiguousRequest::new(16)
+                .align(64 * 1024)
+                .below(DMA32_LIMIT),
+        )
         .expect("DMA32 contiguous");
     check!(
         case.name,
@@ -590,11 +628,11 @@ fn contiguous() {
     );
     // One frame, and free + reuse returns the same start.
     let one = frames
-        .allocate_contiguous(1, FRAME_SIZE, u64::MAX)
+        .allocate_contiguous(req(1, FRAME_SIZE, u64::MAX))
         .expect("one frame");
     check!(case.name, frames.free_contiguous(one).is_ok(), "free one");
     let again = frames
-        .allocate_contiguous(1, FRAME_SIZE, u64::MAX)
+        .allocate_contiguous(req(1, FRAME_SIZE, u64::MAX))
         .expect("one frame again");
     check!(
         case.name,
@@ -608,6 +646,56 @@ fn contiguous() {
         frames.free_contiguous(again).is_ok(),
         "free again"
     );
+    // Boundary / no-cross and min_phys: 0xf0003000 + 64 KiB would cross
+    // 0xf0010000, so the run moves there.
+    let fenced = frames
+        .allocate_contiguous(
+            ContiguousRequest::new(16)
+                .no_cross(64 * 1024)
+                .above(0xf000_3000)
+                .below(DMA32_LIMIT),
+        )
+        .expect("no-cross run");
+    check!(
+        case.name,
+        fenced.start == 0xf001_0000 && fenced.start / 0x1_0000 == (fenced.end() - 1) / 0x1_0000,
+        "no-cross run {:#x}..{:#x}",
+        fenced.start,
+        fenced.end()
+    );
+    check!(
+        case.name,
+        frames.free_contiguous(fenced).is_ok(),
+        "free fenced"
+    );
+    for (request, expected, what) in [
+        (
+            ContiguousRequest::new(32).no_cross(64 * 1024),
+            ContiguousError::BadBoundary,
+            "run larger than its boundary",
+        ),
+        (
+            ContiguousRequest::new(2).no_cross(48 * 1024),
+            ContiguousError::BadBoundary,
+            "non-power-of-two boundary",
+        ),
+        (
+            ContiguousRequest::new(2)
+                .above(DMA32_LIMIT)
+                .below(DMA32_LIMIT),
+            ContiguousError::BadRange,
+            "empty window",
+        ),
+    ] {
+        let free = frames.stats().free;
+        let result = frames.allocate_contiguous(request);
+        check!(case.name, result == Err(expected), "{what}: {result:?}");
+        check!(
+            case.name,
+            frames.stats().free == free,
+            "{what}: partial allocation"
+        );
+    }
     let free_before_errors = frames.stats().free;
     for (count, alignment, limit, expected, what) in [
         (
@@ -660,7 +748,7 @@ fn contiguous() {
             "below the first RAM",
         ),
     ] {
-        let result = frames.allocate_contiguous(count, alignment, limit);
+        let result = frames.allocate_contiguous(req(count, alignment, limit));
         check!(case.name, result == Err(expected), "{what}: {result:?}");
         check!(
             case.name,
@@ -691,7 +779,7 @@ fn contiguous() {
         .unwrap_or_else(|problem| panic!("memory torture failed [contiguous]: {problem}"));
     fragmented();
     report(format_args!(
-        "contiguous: 272 MiB run 0xff000000..0x110000000 across 4 GiB (avoids reserved page), DMA32-limited aligned run, 1 frame + reuse, 7 invalid requests rejected without partial allocation, fragmented memory refuses 2 frames, double free rejected: PASS"
+        "contiguous: 272 MiB run 0xff000000..0x110000000 across 4 GiB (avoids reserved page), DMA32-limited aligned run, 64 KiB no-cross run above a min address, 1 frame + reuse, 10 invalid requests rejected without partial allocation, fragmented memory refuses 2 frames, double free rejected: PASS"
     ));
 }
 
@@ -717,7 +805,7 @@ fn fragmented() {
     let free = frames.stats().free;
     check!(
         case.name,
-        frames.allocate_contiguous(2, FRAME_SIZE, u64::MAX) == Err(ContiguousError::NoSpace),
+        frames.allocate_contiguous(req(2, FRAME_SIZE, u64::MAX)) == Err(ContiguousError::NoSpace),
         "2 frames in fragmented memory"
     );
     check!(
@@ -726,7 +814,7 @@ fn fragmented() {
         "failed request allocated something"
     );
     let single = frames
-        .allocate_contiguous(1, FRAME_SIZE, u64::MAX)
+        .allocate_contiguous(req(1, FRAME_SIZE, u64::MAX))
         .expect("1 frame in fragmented memory");
     check!(
         case.name,
@@ -742,7 +830,7 @@ fn fragmented() {
         "fragmented counts not restored"
     );
     let all = frames
-        .allocate_contiguous(total as u64, FRAME_SIZE, u64::MAX)
+        .allocate_contiguous(req(total as u64, FRAME_SIZE, u64::MAX))
         .expect("whole map once defragmented");
     check!(
         case.name,
@@ -772,39 +860,199 @@ fn direct_map_hole() {
     let storage = Storage::new(6 * GIB / FRAME_SIZE / 64 + 64);
     let frames = build(&case, &storage);
     let map = frames.map();
-    let mut counts = [0u64; 3];
+    let mut counts = [0u64; 2];
+    // Pretend the kernel image is 0x100000..0x300000 with text/rodata up to
+    // 0x200000: all its frames must be 4 KiB, text/rodata read-only.
     let limit = super::kspace::plan_direct_map(
         map,
         LIMIT_36,
-        true,
+        (0x10_0000, 0x30_0000),
         (0x10_0000, 0x20_0000),
-        |phys, size, _| {
+        |phys, size, read_only| {
             check!(
                 case.name,
                 map.is_ram_range(phys, phys + size),
                 "page {phys:#x}+{size:#x} covers non-RAM"
             );
-            counts[match size {
-                GIB => 0,
-                0x20_0000 => 1,
-                _ => 2,
-            }] += 1;
+            check!(
+                case.name,
+                size == 0x20_0000 || size == FRAME_SIZE,
+                "page size {size:#x} planned"
+            );
+            let in_image = phys < 0x30_0000 && phys + size > 0x10_0000;
+            check!(
+                case.name,
+                !in_image || size == FRAME_SIZE,
+                "large page over kernel image at {phys:#x}"
+            );
+            check!(
+                case.name,
+                read_only == (0x10_0000..0x20_0000).contains(&phys),
+                "text/rodata alias writable at {phys:#x}"
+            );
+            counts[usize::from(size == FRAME_SIZE)] += 1;
             Ok::<(), ()>(())
         },
     )
     .expect("plan");
     check!(case.name, limit == 0x1_8000_0000, "limit {limit:#x}");
-    // 4..5 GiB is a whole GiB; 5..6 GiB holds the NVS block: only 2 MiB pages there.
-    check!(case.name, counts[0] >= 1, "no 1 GiB page planned");
+    // A capacity below the RAM end clamps the plan exactly there.
+    let clamped =
+        super::kspace::plan_direct_map(map, 0x1_2000_0000, (0, 0), (0, 0), |phys, size, _| {
+            check!(
+                case.name,
+                phys + size <= 0x1_2000_0000,
+                "page above the capacity"
+            );
+            Ok::<(), ()>(())
+        })
+        .expect("plan");
+    check!(
+        case.name,
+        clamped == 0x1_2000_0000,
+        "clamped limit {clamped:#x}"
+    );
     report(format_args!(
-        "direct-map-hole: reserved pages and ACPI NVS inside aligned blocks are never bridged ({} x 1 GiB, {} x 2 MiB, {} x 4 KiB planned): PASS",
-        counts[0], counts[1], counts[2]
+        "direct-map-hole: reserved pages and ACPI NVS inside aligned blocks never bridged, kernel-image frames 4 KiB, text/rodata read-only, no 1 GiB pages, capacity clamp exact ({} x 2 MiB, {} x 4 KiB planned): PASS",
+        counts[0], counts[1]
+    ));
+}
+
+/// RAM far above the managed limit is counted, never allocated, and costs
+/// no metadata; sparse RAM inside the limit costs metadata only for itself.
+fn sparse_high() {
+    static SPARSE: [Entry; 3] = [
+        (0x10_0000, 0x1ff0_0000, USABLE),        // 1 MiB .. 512 MiB
+        (0x40_0000_0000, 0x2000_0000, USABLE),   // 256 GiB .. 256.5 GiB
+        (0x4100_0000_0000, 0x2000_0000, USABLE), // 65 TiB: beyond the 512 GiB limit
+    ];
+    let case = Case {
+        name: "sparse-high",
+        entries: &SPARSE,
+        phys_limit: 1 << 48,
+    };
+    let storage = Storage::new(16 * 1024);
+    let mut inputs = RegionList::new();
+    for &(base, length, kind) in case.entries {
+        if let Some((start, end, kind)) = firmware_region(base, length, kind, case.phys_limit) {
+            inputs.push_firmware(start, end, kind).expect("input");
+        }
+    }
+    let mut frames = new_allocator();
+    frames
+        .init(
+            &mut inputs,
+            super::kspace::DIRECT_MAP_MAX,
+            Metadata::External {
+                pointer: storage.pointer(),
+                words: storage.words(),
+            },
+        )
+        .expect("sparse init");
+    let stats = frames.stats();
+    let words = frames.metadata_words_used();
+    let managed_frames = (0x1ff0_0000 + 0x2000_0000) / FRAME_SIZE;
+    check!(
+        case.name,
+        stats.allocatable as u64 == managed_frames,
+        "allocatable {}",
+        stats.allocatable
+    );
+    check!(
+        case.name,
+        stats.unmanaged_usable_bytes == 0x2000_0000,
+        "unmanaged {:#x}",
+        stats.unmanaged_usable_bytes
+    );
+    check!(
+        case.name,
+        stats.highest_managed == 0x40_2000_0000,
+        "highest {:#x}",
+        stats.highest_managed
+    );
+    // 1 bit per managed frame (+ rounding), not per frame up to 256.5 GiB.
+    check!(
+        case.name,
+        words as u64 <= managed_frames / 64 + 8,
+        "metadata {words} words"
+    );
+    let mut highest = 0;
+    let mut drained = 0u64;
+    while let Some(frame) = frames.allocate() {
+        highest = highest.max(frame.end());
+        drained += 1;
+    }
+    check!(
+        case.name,
+        highest <= super::kspace::DIRECT_MAP_MAX && drained == managed_frames,
+        "drain {drained} highest {highest:#x}"
+    );
+    report(format_args!(
+        "sparse-high: RAM at 256 GiB costs {words} bitmap words ({} KiB, not {} KiB flat), 512 MiB at 65 TiB reported unmanaged and never allocated (highest frame {highest:#x}): PASS",
+        words * 8 / 1024,
+        0x40_2000_0000u64 / FRAME_SIZE / 8 / 1024
+    ));
+}
+
+static ISLANDS: [Entry; 6] = [
+    (0x100_0000, 0x100_0000, USABLE),
+    (0x120_0800, 0x100, RESERVED), // 256-byte reserved island mid-frame
+    (0x130_0ff0, 0x20, BAD),       // straddles two frames
+    (0x140_0000, 0x10_0000, ACPI), // ACPI reclaimable ...
+    (0x148_0000, 0x10_0000, RESERVED), // ... overlapped by reserved
+    (0x160_0000, 0, RESERVED),     // zero length: ignored
+];
+
+/// Reserved wins over ACPI reclaimable where they overlap.
+fn acpi_overlap() {
+    let case = Case {
+        name: "acpi-overlap",
+        entries: &ISLANDS,
+        phys_limit: LIMIT_36,
+    };
+    let storage = Storage::new(1024);
+    let frames = build(&case, &storage);
+    let kind_at = |address: u64| {
+        frames
+            .map()
+            .regions()
+            .iter()
+            .find(|region| region.start <= address && address < region.end)
+            .map(|region| region.kind)
+    };
+    check!(
+        case.name,
+        kind_at(0x148_0000) == Some(RegionKind::Reserved),
+        "overlap not reserved"
+    );
+    check!(
+        case.name,
+        kind_at(0x140_0000) == Some(RegionKind::AcpiReclaimable),
+        "ACPI reclaimable lost"
+    );
+    check!(
+        case.name,
+        kind_at(0x150_0000) == Some(RegionKind::Reserved),
+        "reserved tail"
+    );
+    check!(
+        case.name,
+        kind_at(0x160_0000) == Some(RegionKind::Usable),
+        "zero-length entry reserved something"
+    );
+    check!(
+        case.name,
+        kind_at(0x120_0000) == Some(RegionKind::Reserved),
+        "island not rounded outward"
+    );
+    report(format_args!(
+        "acpi-overlap: reserved beats ACPI reclaimable, ACPI reclaimable stays unavailable, sub-page islands reserve their whole frames, zero-length entries ignored: PASS"
     ));
 }
 
 /// Run every torture case. Bounded: about a dozen lines.
 pub fn run() {
-    let cases: [(Case, &[(u64, u64)]); 7] = [
+    let cases: [(Case, &[(u64, u64)]); 8] = [
         (
             Case {
                 name: "overlap",
@@ -828,6 +1076,14 @@ pub fn run() {
                 phys_limit: LIMIT_36,
             },
             &[(0, 0x40_0000)],
+        ),
+        (
+            Case {
+                name: "islands",
+                entries: &ISLANDS,
+                phys_limit: LIMIT_36,
+            },
+            &[(0, 0x200_0000)],
         ),
         (
             Case {
@@ -882,12 +1138,14 @@ pub fn run() {
         }
     }
     arithmetic();
+    acpi_overlap();
+    sparse_high();
     zones();
     contiguous();
     direct_map_hole();
     huge_region();
     report(format_args!(
         "PASS ({} synthetic maps, {total} frames drained)",
-        cases.len() + 3
+        cases.len() + 5
     ));
 }

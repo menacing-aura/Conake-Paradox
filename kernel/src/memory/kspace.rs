@@ -6,7 +6,7 @@
 //! | Range | Mapping |
 //! |---|---|
 //! | `KERNEL_VMA + 0x100000..image end` (P4 slot 511) | the kernel image at its higher-half link address (PDX-008HH), 4 KiB pages: boot header/trampoline R+NX, text R+X, rodata R+NX, data/bss R+W+NX; bootstrap page tables left unmapped |
-//! | `DIRECT_MAP_BASE + P` (P4 slot 256) | direct map of RAM-type regions only (usable, ACPI reclaimable, kernel, boot, frame bitmap) below `memory::direct_map_capacity()`, R+W+NX, write-back; 1 GiB pages where the CPU has them and a whole aligned GiB is RAM, else 2 MiB where a whole aligned block is RAM, else 4 KiB at edges; the kernel's text/rodata frames are aliased read-only |
+//! | `DIRECT_MAP_BASE + P` (P4 slot 256) | direct map of RAM-type regions only (usable, ACPI reclaimable, kernel, boot, frame bitmap) below `memory::direct_map_capacity()`, R+W+NX, supervisor, write-back; 2 MiB where a whole aligned block is RAM and outside the kernel image, else 4 KiB (edges, holes, kernel image frames); 1 GiB pages deferred; the kernel's text/rodata frames are aliased read-only |
 //! | `VGA_WINDOW` (P4 slot 384) | the VGA text page 0xB8000, R+W+NX, `MemoryType::Uncached` |
 //! | slots 384+ (scratch, heap, kernel stacks) | the existing higher-half subtrees, shared unchanged |
 //!
@@ -38,24 +38,22 @@ pub const DIRECT_MAP_MAX: u64 = 512 << 30;
 /// Uncached VGA text window (P4 slot 384, away from the memory self-test page).
 pub const VGA_WINDOW: u64 = 0xffff_c000_4000_0000;
 const LARGE: u64 = 2 << 20;
-const GIANT: u64 = 1 << 30;
 /// P4 slot of the kernel image window (KERNEL_VMA).
 const IMAGE_SLOT: usize = 511;
 
 static DIRECT_LIMIT: AtomicU64 = AtomicU64::new(0);
-static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 const LARGE_PAGES: usize = 0;
 const SMALL_PAGES: usize = 1;
 const IMAGE_PAGES: usize = 2;
 const RECLAIMED_TABLES: usize = 3;
 const RECLAIMED_INFO: usize = 4;
 const RECLAIMED_STACK: usize = 5;
-const GIANT_PAGES: usize = 6;
 
-/// Direct-map page counts chosen at the switch: (1 GiB, 2 MiB, 4 KiB).
-pub fn direct_map_pages() -> (u64, u64, u64) {
+/// Direct-map page counts chosen at the switch: (2 MiB, 4 KiB). 1 GiB
+/// direct-map pages are deferred (PDX-008M amendment).
+pub fn direct_map_pages() -> (u64, u64) {
     (
-        STATS[GIANT_PAGES].load(Ordering::Relaxed),
         STATS[LARGE_PAGES].load(Ordering::Relaxed),
         STATS[SMALL_PAGES].load(Ordering::Relaxed),
     )
@@ -87,16 +85,18 @@ impl From<MapError> for HardenError {
 ///
 /// RAM-type regions ([`RegionKind::is_ram`]) below `capacity` are merged into
 /// runs; any gap or non-RAM region (reserved, MMIO hole, ACPI NVS, bad,
-/// unknown, legacy low memory) ends a run. Inside a run each page is the
-/// largest of 1 GiB (when `giant_ok`), 2 MiB, 4 KiB that is naturally
-/// aligned, lies wholly inside the run, and does not overlap `protect` (the
-/// kernel text/rodata span, which needs a read-only alias), so a large page
-/// never bridges a hole. Pages inside `protect` are 4 KiB and read-only.
+/// unknown, legacy low memory) ends a run. Inside a run a page is 2 MiB when
+/// that naturally aligned block lies wholly inside the run and does not
+/// touch `small_only` (the kernel image frames); otherwise 4 KiB. A 2 MiB
+/// page therefore never crosses a hole, a firmware boundary or the kernel
+/// image. Pages inside `read_only` (kernel .text/.rodata) are 4 KiB and
+/// read-only, so those frames never get a writable alias. 1 GiB pages are
+/// deferred.
 pub(crate) fn plan_direct_map<E>(
     map: &super::map::MemoryMap,
     capacity: u64,
-    giant_ok: bool,
-    protect: (u64, u64),
+    small_only: (u64, u64),
+    read_only: (u64, u64),
     mut emit: impl FnMut(u64, u64, bool) -> Result<(), E>,
 ) -> Result<u64, E> {
     let mut runs = [(0u64, 0u64); super::map::MAX_MAP_REGIONS];
@@ -117,25 +117,16 @@ pub(crate) fn plan_direct_map<E>(
             count += 1;
         }
     }
-    let (protect_start, protect_end) = protect;
     let mut limit = 0;
     for &(start, end) in &runs[..count] {
         let mut phys = start;
         while phys < end {
-            let fits = |size: u64| {
-                phys.is_multiple_of(size)
-                    && phys + size <= end
-                    && (phys + size <= protect_start || phys >= protect_end)
-            };
-            let size = if giant_ok && fits(GIANT) {
-                GIANT
-            } else if fits(LARGE) {
-                LARGE
-            } else {
-                PAGE_SIZE
-            };
-            let read_only = size == PAGE_SIZE && (protect_start..protect_end).contains(&phys);
-            emit(phys, size, read_only)?;
+            let large = phys.is_multiple_of(LARGE)
+                && phys + LARGE <= end
+                && (phys + LARGE <= small_only.0 || phys >= small_only.1);
+            let size = if large { LARGE } else { PAGE_SIZE };
+            let ro = size == PAGE_SIZE && (read_only.0..read_only.1).contains(&phys);
+            emit(phys, size, ro)?;
             phys += size;
         }
         limit = limit.max(end);
@@ -178,24 +169,19 @@ pub fn harden() -> Result<(), HardenError> {
     // region or gap, so no large page can bridge a hole, MMIO, reserved,
     // ACPI NVS or bad memory.
     let capacity = super::direct_map_capacity();
-    let giant_ok = arch::cpu::caps().page_1g;
     let limit = {
         // A copy: mapping allocates page tables, which takes the frame lock.
         let map = FRAMES.lock().map().clone();
         plan_direct_map(
             &map,
             capacity,
-            giant_ok,
+            (image_start, image_end),
             (image_start, layout.writable_start),
             |phys, size, read_only| {
                 let virt = DIRECT_MAP_BASE + phys;
                 // SAFETY: unpublished root.
                 unsafe {
                     match size {
-                        GIANT => {
-                            paging::map_1g_into(root, virt, phys, PageFlags::WRITABLE)?;
-                            STATS[GIANT_PAGES].fetch_add(1, Ordering::Relaxed);
-                        }
                         LARGE => {
                             paging::map_2m_into(root, virt, phys, PageFlags::WRITABLE)?;
                             STATS[LARGE_PAGES].fetch_add(1, Ordering::Relaxed);
@@ -242,6 +228,11 @@ pub fn harden() -> Result<(), HardenError> {
         )
     }?;
 
+    // 4a. PDX-008M: the VGA page is held UC in the memory-type registry for
+    // the life of the kernel (no WB alias can be created for it).
+    super::memtype::reserve(0xb8000, PAGE_SIZE, MemoryType::Uncached)
+        .map_err(|_| HardenError::Map(MapError::CacheAlias))?;
+
     // 4b. PDX-008M: an empty P3 for the MMIO window, so MMIO mapped after
     // processes exist is still shared with every process root.
     // SAFETY: unpublished root.
@@ -283,9 +274,8 @@ pub fn harden() -> Result<(), HardenError> {
 
     let _ = writeln!(
         Serial,
-        "[paradox] address space: kernel root {root:#x}; direct map {DIRECT_MAP_BASE:#x} for RAM below {} MiB ({} x 1 GiB, {} x 2 MiB, {} x 4 KiB); image phys {image_start:#x}-{image_end:#x} at {:#x} ({} pages); lower half empty; VGA window {VGA_WINDOW:#x}",
+        "[paradox] address space: kernel root {root:#x}; direct map {DIRECT_MAP_BASE:#x} for RAM below {} MiB ({} x 2 MiB, {} x 4 KiB); image phys {image_start:#x}-{image_end:#x} at {:#x} ({} pages); lower half empty; VGA window {VGA_WINDOW:#x}",
         limit >> 20,
-        STATS[GIANT_PAGES].load(Ordering::Relaxed),
         STATS[LARGE_PAGES].load(Ordering::Relaxed),
         STATS[SMALL_PAGES].load(Ordering::Relaxed),
         KERNEL_VMA + image_start,
