@@ -126,7 +126,7 @@ Acceptance gate:
 
 #### PDX-005 — Kernel heap
 - **Owner:** Codex
-- **Status:** QEMU VERIFIED — pending project review
+- **Status:** APPROVED — heap architecture and QEMU verification reviewed; ready for integration
 - **Branch:** `agent/codex/pdx-005-kernel-heap`
 - **Base:** `dev/paradox-kernel-current` @ `258596562f5adeb2aece1f7a7f1f356ac5274cb7`
 
