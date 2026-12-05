@@ -28,10 +28,9 @@ The long-term target is an independent Paradox kernel, Paradox userspace, Parado
 ## Current state
 
 Current kernel version is **v0.0.1**. PDX-002 through PDX-008 are approved
-and integrated in `dev/paradox-kernel-current` (`1e47ed1`). PDX-008H
-(address-space hardening) QEMU portion is done on
-`agent/hark/pdx-008h-address-space-hardening` and awaits review; its
-real-hardware portion has not been performed.
+and integrated in `dev/paradox-kernel-current` (`1e47ed1`). PDX-008H has
+manager approval for QEMU. The real-hardware checkpoint is pending.
+PDX-009 is on a separate branch based on that approved QEMU work.
 
 The repository currently contains:
 
@@ -52,6 +51,8 @@ The repository currently contains:
 - Kernel-owned address space: higher-half direct map, kernel image mapped
   with per-section permissions, bootstrap identity map retired (PDX-008H,
   QEMU only).
+- Kernel block-device registry, QEMU ATA PIO, and userspace storage metadata
+  on the PDX-009 branch.
 - A custom linker script.
 - Rust bare-metal target configuration for `x86_64-unknown-none`.
 
@@ -241,9 +242,12 @@ Acceptance gate:
 - no PDX-009 storage/filesystem work is added
 
 #### PDX-009 — Storage + block-device foundation
-- **Status:** MAY DEVELOP IN PARALLEL ON A SEPARATE BRANCH; DO NOT INTEGRATE UNTIL PDX-008H REAL-HARDWARE CHECKPOINT PASSES
-- **Owner:** Codex (when assigned by project owner/manager)
-- **Goal:** implement the QEMU storage/block-device foundation without changing the hardware-validation gate on `dev/paradox-kernel-current`.
+- **Owner:** Codex
+- **Branch:** `agent/codex/pdx-009-storage`
+- **Base:** `agent/hark/pdx-008h-address-space-hardening` @ `38f8729f1aa86979ffa668df81d3be04f6cf8e03`
+- **Status:** QEMU VERIFIED — pending project review. Integration requires
+  manager clearance of the PDX-008H real-hardware checkpoint.
+- **Goal:** provide kernel block I/O and a safe userspace metadata query.
 
 ### Critic review backlog — Grok review notes
 
@@ -862,7 +866,74 @@ Must be tested on real hardware (next step, sacrificial BIOS/CSM x86_64 box):
   only, expected to fail on hardware -> needs ACPI) and 8042 reboot.
 Recommended next step: manager review of
   agent/hark/pdx-008h-address-space-hardening; then the real-hardware smoke.
-  PDX-009 stays blocked.
+  The manager approved the QEMU portion at 38f8729 and authorized parallel
+  PDX-009 development. Integration still requires the hardware checkpoint.
+```
+
+```text
+Milestone: PDX-009 — Storage + block-device foundation
+Branch: agent/codex/pdx-009-storage
+Base: agent/hark/pdx-008h-address-space-hardening @ 38f8729f1aa86979ffa668df81d3be04f6cf8e03
+Implementation commit: a85dcdaf1c04fe26a2695d11feaac48c5945ea19
+  The following commit records this handoff. Use git rev-parse HEAD
+  on the storage branch to get the tip including the handoff.
+Implemented:
+  - Kernel BlockDevice trait and four-slot registry. Checked synchronous
+    read/write/flush calls, public geometry, model, and capability metadata.
+  - Legacy ATA PIO primary master for QEMU PC, probed with IDENTIFY. Bounded
+    status polling, a nonblocking controller claim, and timeout latching.
+  - Additive ABI v2 STORAGE_INFO (23) and shell diskinfo. The syscall
+    validates the entire user output buffer and returns metadata only.
+  - A generated test disk and a feature-gated boot self-test. Writes require
+    the expected 2048 x 512-byte geometry, model, flush support, and exact
+    sector-zero pattern. The host compares the whole image after shutdown.
+Build and test commands:
+  See README.md, "Verify PDX-002 through PDX-009", for the full kernel and
+  userspace formatting/build/strict Clippy and QEMU debug/release matrix.
+  Storage only:
+    for profile in debug release; do
+        tools/build-image.sh "$profile" --storage-test
+        tools/test-storage.py
+    done
+Observed results (2026-12-05):
+  - Stable Rust 1.100.1, QEMU 8.2.2 TCG with BIOS on x86_64 Ubuntu.
+    Kernel and userspace formatting, debug/release builds, and strict
+    Clippy all passed. All 32 QEMU suite checks passed across both profiles.
+  - PDX-008H address-space tests passed at 128 MiB, 2 GiB, and 5 GiB in
+    each profile. The kernel identity-fault tests still halted as expected.
+  - Storage tests passed with the fixture, without a disk, and with an
+    altered fixture signature in each profile. Reads, write/readback,
+    overwrite, flush, and bounds tests passed. Only LBAs 64 and 80–82
+    changed on the matched fixture. The mismatched disk stayed identical.
+  - Timer ticks advanced, the shell responded, and frame, kernel heap,
+    and process counts stayed stable. Repeated metadata queries and invalid
+    index/output checks passed, including a cross-page write canary.
+  - An additional ordinary release ISO boot detected the fixture and
+    left every disk byte unchanged.
+Observed serial output:
+  [paradox] storage: ata-pio primary-master device=0 model="PARADOX PDX009 TEST" blocks=2048 block_size=512 read_only=false flush=true
+  [paradox] storage test: read patterns and last LBA: PASS
+  [paradox] storage test: invalid requests and boundaries: PASS
+  [paradox] storage test: overwrite, flush and neighbors: PASS
+  [paradox] storage test: repeated I/O, timer progress, no leaks: PASS
+  [paradox] storage test: PASS
+  Disk 0 (PARADOX PDX009 TEST), 2048 blocks x 512 bytes, read-write, flush supported
+Known limitations and hardware assumptions:
+  One primary-master legacy PIO target, 512-byte sectors, LBA28 (128 GiB),
+  and at most 128 blocks per request. A hardware failure can leave a partial
+  transfer. Timed-out controllers require a reboot. The QEMU suite covers
+  real I/O, absence, invalid requests and fixture mismatch. Controller
+  stalls and concurrent channel contention were reviewed in source.
+  PIO uses no new mappings and keeps the PDX-008H VM design. Real-hardware
+  verification belongs to the separate PDX-008H checkpoint.
+Files changed:
+  kernel/src/arch/x86_64/{ata,mod}.rs, kernel/src/storage/{mod,selftest}.rs,
+  kernel/Cargo.toml, kernel/src/{main,syscall}.rs, abi/src/lib.rs,
+  user/src/{sys.rs,bin/shell.rs,bin/utest.rs}, tools/{build-image.sh,test-storage.py},
+  docs/{storage,syscalls,userspace}.md, README.md, AGENTS.md.
+Recommended next step:
+  Review the PDX-009 branch. The project manager must clear the PDX-008H
+  real-hardware checkpoint before integrating storage.
 ```
 
 ### Coordination rules
@@ -913,6 +984,7 @@ The project manager will review the actual branch before marking the next task R
 │       ├── arch/
 │       │   ├── mod.rs
 │       │   └── x86_64/
+│       │       ├── ata.rs    # polled ATA PIO primary master (PDX-009)
 │       │       ├── boot.s   # Multiboot2 header + 32->64-bit trampoline
 │       │       ├── gdt.rs
 │       │       ├── context.rs # thread context switch + trampoline (PDX-006)
@@ -951,6 +1023,9 @@ The project manager will review the actual branch before marking the next task R
 │       │   ├── selftest.rs    # boot scheduler checks, stack-overflow test
 │       │   ├── stack.rs       # guarded kernel stacks
 │       │   └── wait.rs        # wait queues (PDX-008)
+│       ├── storage/
+│       │   ├── mod.rs         # block interface and device registry
+│       │   └── selftest.rs    # disposable-disk fixture checks
 │       ├── syscall.rs         # INT 0x80 ABI v1 (PDX-007) + v2 calls (PDX-008)
 │       ├── serial.rs
 │       ├── sync.rs            # interrupt-safe spin lock
@@ -960,6 +1035,7 @@ The project manager will review the actual branch before marking the next task R
 │   ├── memory.md              # PDX-004 design, migration plan, assumptions
 │   ├── processes.md           # PDX-007 process model, ring 3, CR3/RSP0
 │   ├── scheduler.md           # PDX-006 threads, scheduling, wait queues
+│   ├── storage.md             # PDX-009 design, errors, and test fixture
 │   ├── syscalls.md            # syscall ABI v2
 │   └── userspace.md           # PDX-008 init, libparadox, console, shell, limits
 ├── tools/
@@ -971,7 +1047,8 @@ The project manager will review the actual branch before marking the next task R
 │   ├── test-memory.py
 │   ├── test-processes.py
 │   ├── test-scheduler.py
-│   └── test-shell.py          # PDX-008 interactive QEMU session (QMP keyboard, COM2)
+│   ├── test-shell.py          # PDX-008 interactive QEMU session (QMP keyboard, COM2)
+│   └── test-storage.py        # PDX-009 disposable ATA disk and shell checks
 ├── user/                      # userspace workspace: libparadox + registry programs (PDX-008)
 │   ├── Cargo.toml
 │   ├── link.ld
@@ -1229,11 +1306,11 @@ Do not weaken memory safety or privilege boundaries merely to make a demo easier
 
 Default branch: `main`
 
-`dev/paradox-kernel-current` carries the original PDX-002 through PDX-004
-commits. Its verified PDX-004 tip is
-`258596562f5adeb2aece1f7a7f1f356ac5274cb7`. Use the approved integration tip
-for new kernel milestone branches. Keep the Hark and Codex milestone branches
-as historical references.
+`dev/paradox-kernel-current` carries PDX-002 through PDX-008 at
+`1e47ed139c2fe9f9bc5fd478470429246101fcce`. PDX-009 branches from the
+manager-approved PDX-008H QEMU tip. The manager must clear the PDX-008H
+real-hardware checkpoint before PDX-009 integration. Keep the Hark and Codex
+milestone branches as historical references.
 
 Treat `main` as the stable integration branch.
 
