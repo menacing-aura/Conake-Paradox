@@ -55,9 +55,14 @@ MARKERS = [
     r"memory modern: zones: .*: PASS",
     r"memory modern: contiguous: .*: PASS",
     r"memory modern: page tables: 64 map/unmap rounds in fresh GiBs, 128 emptied P2/P1 tables unlinked -> INVLPG -> freed \(128 freed strictly after invalidation, via tlb::Gather\), free frames back to baseline .*: PASS",
-    r"memory modern: MMIO: owned MmioMapping, volatile raw-pointer accessors \(IOAPIC version 0x[0-9a-f]+, \d+ redirection entries\), .*registry: WC over UC rejected, same-type twin refcounted; .*: PASS",
+    r"memory modern: MMIO mapping metadata: WC/UC conflict policy, same-type reference, page-straddling .* mapping and high physical address mapped without access; 6 invalid requests and 4 invalid map_page aliases rejected: PASS",
     r"memory modern: DMA contract \(synthetic, no device\): .*: PASS",
     r"memory modern: audit: \d+ kernel leaves: no W\+X, no USER, \d+ non-WB leaves each matching its memory-type reservation and none aliasing RAM; direct map \d+ x 2 MiB \+ \d+ x 4 KiB \(no 1 GiB\), every page supervisor, NX, WB, wholly RAM; \d+ kernel text/rodata aliases all 4 KiB read-only: PASS",
+    r"memory modern: MAXPHYADDR=\d+ linear=\d+ NX=(true|false) PAT=(true|false) PGE=(true|false) 1G-cap=(true|false)",
+    r"memory modern: CR0\.WP=(true|false) EFER\.NXE=(true|false) CR0\.CD=(true|false) IA32_PAT=0x[0-9a-f]+",
+    r"memory modern: Direct-map leaves: 2M=\d+ 4K=\d+ 1G=0",
+    r"memory modern: PMM limit=0x[0-9a-f]+ highest frame base=0x[0-9a-f]+",
+    r"memory modern: Normal=\d+ KiB AP trampoline=0x[0-9a-f]+",
     r"memory modern: holes: \d+ gaps/reserved ranges below the direct-map limit 0x[0-9a-f]+, \d+ probes, none mapped: PASS",
     r"memory modern: ceiling: PMM managed limit = direct-map capacity 0x[0-9a-f]+ .*AP trampoline page 0x[0-9a-f]+ reserved below 1 MiB: PASS",
     r"memory torture: overlap: .*: PASS",
@@ -106,11 +111,18 @@ def number(pattern, text, base=10):
     return int(match[1], base)
 
 
-def check(monitor, serial, ram_mib, cpu):
+def check(monitor, serial, ram_mib, cpu, bare_metal=False):
     position = pdx003.wait_for_serial(monitor, serial, pdx003.START)
     for marker in MARKERS:
         position = expect(monitor, serial, position, marker)
     log = pdx003.serial_log(serial)
+    if bare_metal:
+        if "QEMU active MMIO accessor test" in log:
+            raise RuntimeError("bare-metal path performed active MMIO register access")
+        if "MMIO mapping-only validation" not in log:
+            raise RuntimeError("bare-metal path missed MMIO mapping-only checks")
+    elif "QEMU active MMIO accessor test" not in log:
+        raise RuntimeError("QEMU TCG did not exercise volatile IOAPIC accessors")
     if re.search(r"^\[paradox\] (fatal exception|KERNEL PANIC)", log, re.MULTILINE):
         raise RuntimeError("fatal error during boot")
     normal_kib = number(r"memory: zones: DMA \d+ KiB, DMA32 \d+ KiB, Normal (\d+) KiB", log)
@@ -148,7 +160,7 @@ def check(monitor, serial, ram_mib, cpu):
     return summary
 
 
-def run(iso, ram_mib, cpu):
+def run(iso, ram_mib, cpu, bare_metal=False):
     with tempfile.TemporaryDirectory(prefix="paradox-mm-") as directory:
         serial = Path(directory) / "serial.log"
         address = Path(directory) / "qmp.sock"
@@ -158,8 +170,9 @@ def run(iso, ram_mib, cpu):
                 "-machine", "pc,memory-backend=ram0",
                 "-object", f"memory-backend-ram,id=ram0,size={ram_mib}M,reserve=off",
             ]
+        cpu_arg = f"{cpu},hypervisor=off" if bare_metal else cpu
         qemu = subprocess.Popen([
-            "qemu-system-x86_64", *machine, "-cpu", cpu, "-m", f"{ram_mib}M", "-smp", "1",
+            "qemu-system-x86_64", *machine, "-cpu", cpu_arg, "-m", f"{ram_mib}M", "-smp", "1",
             "-cdrom", str(iso), "-boot", "d", "-display", "none",
             "-no-reboot", "-no-shutdown", "-S", "-serial", f"file:{serial}",
             "-qmp", f"unix:{address},server=on,wait=off",
@@ -173,7 +186,7 @@ def run(iso, ram_mib, cpu):
                         raise RuntimeError("invalid QMP greeting")
                     pdx003.command(monitor, "qmp_capabilities")
                     pdx003.command(monitor, "cont")
-                    summary = check(monitor, serial, ram_mib, cpu)
+                    summary = check(monitor, serial, ram_mib, cpu, bare_metal)
                     pdx003.check_running(monitor)
                     monitor.write(b'{"execute":"quit"}\n')
                     monitor.flush()
@@ -192,6 +205,11 @@ def run(iso, ram_mib, cpu):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--memory", action="append", help="MiB[:cpu] (repeatable)")
+    parser.add_argument(
+        "--bare-metal",
+        action="store_true",
+        help="simulate no hypervisor bit in 128 MiB QEMU; verify mapping-only MMIO path",
+    )
     args = parser.parse_args()
     configs = []
     for item in args.memory or DEFAULTS:
@@ -201,13 +219,16 @@ def main():
     try:
         if not iso.is_file():
             raise RuntimeError(f"image missing: {iso}")
+        if args.bare_metal:
+            configs = [(128, "qemu64")]
         for ram, cpu in configs:
-            summary = run(iso, ram, cpu)
+            summary = run(iso, ram, cpu, args.bare_metal)
             print(f"--- -m {ram}M -cpu {cpu}: {summary}")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
-    print("PASS: PDX-008M memory test (" + ", ".join(f"{m} MiB/{c}" for m, c in configs) + ")")
+    mode = " mapping-only hardware-path simulation" if args.bare_metal else ""
+    print("PASS: PDX-008M memory test" + mode + " (" + ", ".join(f"{m} MiB/{c}" for m, c in configs) + ")")
     return 0
 
 

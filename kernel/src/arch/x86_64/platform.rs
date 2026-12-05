@@ -25,20 +25,10 @@ pub fn detect() -> Platform {
         3 => return Platform::OtherHypervisor,
         _ => {}
     }
-    let (_, _, ecx, _) = cpuid(1);
-    let platform = if ecx & (1 << 31) == 0 {
-        Platform::BareMetal
-    } else {
-        let (_, ebx, ecx, edx) = cpuid(0x4000_0000);
-        let mut signature = [0u8; 12];
-        signature[0..4].copy_from_slice(&ebx.to_le_bytes());
-        signature[4..8].copy_from_slice(&ecx.to_le_bytes());
-        signature[8..12].copy_from_slice(&edx.to_le_bytes());
-        if &signature == b"TCGTCGTCGTCG" || signature.starts_with(b"KVMKVMKVM") {
-            Platform::Qemu
-        } else {
-            Platform::OtherHypervisor
-        }
+    let platform = match hypervisor_signature() {
+        None => Platform::BareMetal,
+        Some(sig) if &sig == b"TCGTCGTCGTCG" || sig.starts_with(b"KVMKVMKVM") => Platform::Qemu,
+        Some(_) => Platform::OtherHypervisor,
     };
     let code = match platform {
         Platform::BareMetal => 1,
@@ -47,6 +37,24 @@ pub fn detect() -> Platform {
     };
     DETECTED.store(code, Ordering::Relaxed);
     platform
+}
+
+fn hypervisor_signature() -> Option<[u8; 12]> {
+    if cpuid(1).2 & (1 << 31) == 0 {
+        return None;
+    }
+    let (_, ebx, ecx, edx) = cpuid(0x4000_0000);
+    let mut signature = [0u8; 12];
+    signature[..4].copy_from_slice(&ebx.to_le_bytes());
+    signature[4..8].copy_from_slice(&ecx.to_le_bytes());
+    signature[8..].copy_from_slice(&edx.to_le_bytes());
+    Some(signature)
+}
+
+/// Only the reference emulator opts into active device-register self-tests.
+/// A generic KVM signature does not identify the emulated board.
+pub fn is_qemu_tcg() -> bool {
+    hypervisor_signature() == Some(*b"TCGTCGTCGTCG")
 }
 
 pub fn name() -> &'static str {

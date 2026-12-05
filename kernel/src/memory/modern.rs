@@ -85,12 +85,34 @@ fn check_cpu_decoder() {
         caps.phys_bits == 39 && caps.linear_bits == 48 && caps.nx && caps.page_1g && caps.pat,
         "decode {caps:?}"
     );
-    check!(
-        caps.entry_address_mask() == 0x0000_007f_ffff_f000,
-        "39-bit mask {:#x}",
-        caps.entry_address_mask()
-    );
     let with = |ext8_eax| CpuidWords { ext8_eax, ..base };
+    // Independent exclusive limits (in bytes) for the CPUID fixtures.
+    for (width, limit) in [
+        (36, 64_u64 << 30),
+        (39, 512 << 30),
+        (40, 1 << 40),
+        (46, 64 << 40),
+        (48, 256 << 40),
+    ] {
+        let caps = CpuCaps::decode(with(0x3000 | u32::from(width))).expect("valid width");
+        let mask = caps.entry_address_mask();
+        check!(
+            caps.phys_bits_reported
+                && caps.phys_bits == width
+                && caps.linear_bits == 48
+                && caps.phys_limit() == limit
+                && mask == limit - FRAME_SIZE,
+            "{width}-bit CPU decoded as {caps:?}, mask {mask:#x}"
+        );
+        check!(
+            paging::check_phys_with_mask(limit - 1, mask).is_ok()
+                && [limit, limit + FRAME_SIZE, (1 << 63) | (limit - 1)]
+                    .into_iter()
+                    .all(|addr| paging::check_phys_with_mask(addr, mask)
+                        == Err(MapError::PhysicalOutOfRange)),
+            "{width}-bit physical address bounds"
+        );
+    }
     check!(
         CpuCaps::decode(with(0x301f)) == Err(CpuCapsError::PhysBits(31)),
         "31-bit MAXPHYADDR accepted"
@@ -133,7 +155,7 @@ fn check_cpu_decoder() {
         "managed RAM beyond MAXPHYADDR"
     );
     report(format_args!(
-        "cpu decoder: 39-bit mask, 31/53-bit MAXPHYADDR and 52-bit linear rejected, 36-bit default without 0x80000008, LA57 recorded (not enabled); live MAXPHYADDR={} bits: PASS",
+        "cpu decoder: synthetic 36/39/40/46/48-bit limits, masks and out-of-range rejection, 31/53-bit MAXPHYADDR and 52-bit linear rejected, 36-bit default without 0x80000008, LA57 recorded (not enabled); live MAXPHYADDR={} bits: PASS",
         live.phys_bits
     ));
 }
@@ -236,6 +258,13 @@ fn check_above_4g() {
         frame.start() > 0xffff_ffff,
         "generic allocation {:#x} not above 4 GiB",
         frame.start()
+    );
+    check!(
+        FRAMES
+            .lock()
+            .map()
+            .is_usable_range(frame.start(), frame.end()),
+        "above-4-GiB test frame outside normalized usable RAM"
     );
     let direct = phys_to_virt(frame.start(), FRAME_SIZE)
         .expect("in direct map")
@@ -472,9 +501,6 @@ fn check_table_reclaim() {
 fn check_mmio() {
     let before = frame_stats().free;
     let reservations = super::memtype::live();
-    let qemu = arch::platform::detect() == arch::platform::Platform::Qemu;
-    // The I/O APIC (MMIO on every PC). Register access through the volatile
-    // helpers: select the version register (IOREGSEL=1), read IOWIN.
     let ioapic = mmio::map_mmio(0xfec0_0000, 0x20, MemoryType::Uncached).expect("map IOAPIC");
     check!(
         ioapic.phys() == 0xfec0_0000
@@ -483,23 +509,12 @@ fn check_mmio() {
             && ioapic.memory_type() == MemoryType::Uncached,
         "mapping metadata"
     );
-    ioapic.write_u32(0, 1).expect("IOREGSEL");
-    let version = ioapic.read_u32(0x10).expect("IOWIN");
-    let entries = (version >> 16) & 0xff;
-    if qemu {
-        check!(entries == 23, "QEMU IOAPIC version {version:#x}");
-    }
-    check!(
-        ioapic.read_u32(0x1a) == Err(MmioError::Misaligned),
-        "misaligned access"
-    );
-    check!(
-        ioapic.read_u32(0x20) == Err(MmioError::OutOfBounds),
-        "out-of-bounds access"
-    );
-    check!(ioapic.read_u64(0x1c).is_err(), "access past the end");
     match vm::translate(ioapic.virt()) {
-        Translation::Mapped { phys, flags, .. } => {
+        Translation::Mapped {
+            phys,
+            flags,
+            size: PageSize::Size4K,
+        } => {
             check!(phys == 0xfec0_0000, "MMIO phys {phys:#x}");
             check!(
                 flags.contains(PageFlags::WRITABLE)
@@ -509,21 +524,92 @@ fn check_mmio() {
                 "MMIO flags {flags:?}"
             );
         }
-        Translation::NotMapped => panic!("memory modern test failed: MMIO not mapped"),
+        _ => panic!("memory modern test failed: expected 4 KiB MMIO leaf"),
     }
-    // Memory-type registry: a WC mapping of the same page conflicts; a
-    // second UC mapping of the same range is allowed (refcounted).
     check!(
-        mmio::map_mmio(0xfec0_0000, 0x1000, MemoryType::WriteCombining).err()
-            == Some(MmioError::TypeConflict(MemoryType::Uncached))
-            || !arch::cpu::caps().pat,
-        "conflicting WC alias of a UC page accepted"
+        super::memtype::type_of(ioapic.phys()) == Some(MemoryType::Uncached)
+            && vm::translate(DIRECT_MAP_BASE + ioapic.phys()) == Translation::NotMapped,
+        "MMIO reservation or direct-map exclusion"
     );
-    let twin = mmio::map_mmio(0xfec0_0000, 0x20, MemoryType::Uncached).expect("same-type twin");
-    // Unaligned request crossing a page boundary: two pages, offset kept,
-    // accessors bounded by the requested 16 bytes.
+    let qemu = arch::platform::is_qemu_tcg();
+    if qemu {
+        check_qemu_mmio(&ioapic);
+    }
+    let virt = ioapic.virt();
+    drop(ioapic);
+    check!(
+        vm::translate(virt) == Translation::NotMapped,
+        "MMIO not unmapped on drop"
+    );
+    check!(mmio::live_mappings() == 0, "MMIO window not released");
+    check!(
+        super::memtype::live() == reservations,
+        "memory-type reservations not released"
+    );
+    check!(frame_stats().free == before, "MMIO tests leaked frames");
+    check_mmio_mappings();
+    report(format_args!(
+        "MMIO mapping-only validation: 4 KiB UC RW supervisor NX, no direct alias, metadata/reservation and conflicts checked, reservation released on unmap: PASS"
+    ));
+}
+
+/// Exercise actual volatile accessors only on the positively identified TCG board.
+fn check_qemu_mmio(ioapic: &mmio::MmioMapping) {
+    ioapic.write_u32(0, 1).expect("IOREGSEL");
+    let version = ioapic.read_u32(0x10).expect("IOWIN");
+    let entries = (version >> 16) & 0xff;
+    check!(entries == 23, "QEMU IOAPIC version {version:#x}");
+    check!(
+        ioapic.read_u32(0x1a) == Err(MmioError::Misaligned),
+        "misaligned access"
+    );
+    check!(
+        ioapic.read_u32(0x20) == Err(MmioError::OutOfBounds),
+        "out-of-bounds access"
+    );
+    check!(
+        ioapic.read_u8(0x20) == Err(MmioError::OutOfBounds),
+        "out-of-bounds byte read"
+    );
+    check!(
+        ioapic.write_u8(0x20, 0) == Err(MmioError::OutOfBounds),
+        "out-of-bounds byte write"
+    );
+    check!(
+        ioapic.write_u64(0x20, 0) == Err(MmioError::OutOfBounds),
+        "out-of-bounds u64 write"
+    );
+    check!(ioapic.read_u64(0x1c).is_err(), "access past the end");
+    report(format_args!(
+        "QEMU active MMIO accessor test: IOAPIC version {version:#x}, {} redirection entries, IOREGSEL/IOWIN volatile path: PASS",
+        entries + 1
+    ));
+}
+
+/// Validate MMIO mappings and reservations without touching device registers.
+fn check_mmio_mappings() {
+    let reservations = super::memtype::live();
     let caps = arch::cpu::caps();
     let wc_kind = paging::effective_type(MemoryType::WriteCombining);
+    let uncached = mmio::map_mmio(0xfec0_0000, 0x20, MemoryType::Uncached).expect("UC base");
+    // Memory-type registry: a WC mapping of the same page conflicts; a
+    // second same-type mapping is allowed (refcounted). Without PAT, WC maps
+    // as UC, so it is same-type rather than conflicting.
+    match mmio::map_mmio(0xfec0_0000, 0x1000, MemoryType::WriteCombining) {
+        Err(MmioError::TypeConflict(MemoryType::Uncached)) if wc_kind != MemoryType::Uncached => {}
+        Ok(mapping) if wc_kind == MemoryType::Uncached => drop(mapping),
+        result => panic!("memory modern test failed: WC/UC registry result {result:?}"),
+    }
+    let twin = mmio::map_mmio(0xfec0_0000, 0x20, MemoryType::Uncached).expect("same-type twin");
+    check!(
+        twin.phys() == 0xfec0_0000
+            && twin.len() == 0x20
+            && super::memtype::type_of(twin.phys()) == Some(MemoryType::Uncached),
+        "same-type MMIO reservation metadata"
+    );
+    // Unaligned request crossing a page boundary: two pages, offset kept,
+    // bounds represented by mapping metadata only. No volatile accessor is
+    // called here; that path is exclusive to the QEMU TCG branch.
     let straddle = mmio::map_mmio(0xfec0_1ff8, 0x10, MemoryType::WriteCombining).expect("straddle");
     let (s0, s1) = straddle.span();
     check!(
@@ -534,22 +620,13 @@ fn check_mmio() {
         straddle.offset()
     );
     check!(
-        straddle.read_u8(0x10) == Err(MmioError::OutOfBounds),
-        "straddle bound"
-    );
-    // Rejected before any access: out of bounds, misaligned.
-    check!(
-        straddle.write_u8(0x10, 0) == Err(MmioError::OutOfBounds),
-        "straddle write bound"
-    );
-    check!(
-        straddle.write_u64(0x4, 0) == Err(MmioError::Misaligned),
-        "straddle misaligned write"
-    );
-    check!(
         matches!(vm::translate(straddle.virt() + 8), Translation::Mapped { phys, flags, .. }
             if phys == 0xfec0_2000 && flags.memory_type() == wc_kind),
         "second page of the straddling mapping"
+    );
+    check!(
+        super::memtype::type_of(0xfec0_2000) == Some(wc_kind),
+        "straddling range memory-type reservation"
     );
     // MMIO above the RAM direct-map limit but below MAXPHYADDR.
     let high_phys = caps.phys_limit() - 2 * FRAME_SIZE;
@@ -559,17 +636,7 @@ fn check_mmio() {
         high_phys >= kspace::direct_map_limit(),
         "high MMIO test address is RAM"
     );
-    let virt = ioapic.virt();
-    drop((ioapic, twin, straddle, high));
-    check!(
-        vm::translate(virt) == Translation::NotMapped,
-        "MMIO not unmapped on drop"
-    );
-    check!(mmio::live_mappings() == 0, "MMIO window not released");
-    check!(
-        super::memtype::live() == reservations,
-        "memory-type reservations not released"
-    );
+    drop(straddle);
     let kernel_phys = arch::kernel_phys(run as *const () as u64);
     let frame = super::allocate_frame().expect("frame");
     for (result, expected, what) in [
@@ -607,7 +674,7 @@ fn check_mmio() {
         check!(result == Some(expected), "MMIO {what}: {result:?}");
     }
     let vga = PhysFrame::from_start(0xb8000).expect("aligned");
-    let device = PhysFrame::from_start(0xfec0_0000).expect("aligned");
+    let device = PhysFrame::from_start(0xfec0_1000).expect("aligned");
     for (result, expected, what) in [
         (
             vm::map_page(
@@ -643,12 +710,15 @@ fn check_mmio() {
         check!(result == Err(expected), "{what}: {result:?}");
     }
     let _ = super::free_frame(frame);
-    check!(frame_stats().free == before, "MMIO tests leaked frames");
     report(format_args!(
-        "MMIO: owned MmioMapping, volatile raw-pointer accessors (IOAPIC version {version:#x}, {} redirection entries), misaligned/out-of-bounds access rejected; registry: WC over UC rejected, same-type twin refcounted; page-straddling sub-page {} mapping; MMIO near MAXPHYADDR above RAM; drop unmaps + releases window and reservation; 6 invalid requests and 4 invalid map_page aliases rejected: PASS",
-        entries + 1,
+        "MMIO mapping metadata: WC/UC conflict policy, same-type reference, page-straddling {} mapping and high physical address mapped without access; 6 invalid requests and 4 invalid map_page aliases rejected: PASS",
         wc_kind.name()
     ));
+    drop((uncached, twin, high));
+    check!(
+        super::memtype::live() == reservations,
+        "mapping-only reservations not released"
+    );
 }
 
 /// Bounded synthetic DMA contract (no device): an owned DMA32 descriptor
@@ -824,13 +894,70 @@ fn check_audit() {
     }
     let (large, small) = kspace::direct_map_pages();
     check!(
-        sizes[1] == large && sizes[2] == small,
+        text_aliases > 0 && sizes[1] == large && sizes[2] == small,
         "direct-map audit {sizes:?} differs from the switch ({large}, {small})"
     );
     report(format_args!(
         "audit: {leaves} kernel leaves: no W+X, no USER, {non_wb_count} non-WB leaves each matching its memory-type reservation and none aliasing RAM; direct map {} x 2 MiB + {} x 4 KiB (no 1 GiB), every page supervisor, NX, WB, wholly RAM; {text_aliases} kernel text/rodata aliases all 4 KiB read-only: PASS",
         sizes[1], sizes[2]
     ));
+    record_checkpoint(sizes);
+}
+
+// Keep the audited values until the console takes over the VGA screen.
+// The reference laptop may have no COM1 connector.
+static CHECKPOINT: crate::sync::IrqLock<Option<[crate::diag::Line; 5]>> =
+    crate::sync::IrqLock::new(None);
+
+fn record_checkpoint([giant, large, small]: [u64; 3]) {
+    let caps = arch::cpu::caps();
+    let stats = frame_stats();
+    let (wp, nxe, cd) = paging::protection_status();
+    let line = |args: core::fmt::Arguments<'_>| {
+        let mut line = crate::diag::Line::new();
+        line.write_fmt(args).expect("checkpoint line");
+        report(format_args!("{}", line.as_str()));
+        line
+    };
+    let lines = [
+        line(format_args!(
+            "MAXPHYADDR={} linear={} NX={} PAT={} PGE={} 1G-cap={}",
+            caps.phys_bits, caps.linear_bits, caps.nx, caps.pat, caps.pge, caps.page_1g
+        )),
+        line(format_args!(
+            "CR0.WP={wp} EFER.NXE={nxe} CR0.CD={cd} IA32_PAT={:#018x}",
+            paging::pat_msr()
+        )),
+        line(format_args!(
+            "Direct-map leaves: 2M={large} 4K={small} 1G={giant}"
+        )),
+        line(format_args!(
+            "PMM limit={:#x} highest frame base={:#x}",
+            stats.managed_limit,
+            stats.highest_managed - FRAME_SIZE
+        )),
+        line(format_args!(
+            "Normal={} KiB AP trampoline={:#x}",
+            stats.zone_total[Zone::Normal as usize] as u64 * FRAME_SIZE / 1024,
+            super::ap_trampoline_page()
+        )),
+    ];
+    check!(
+        wp && nxe && !cd,
+        "unexpected paging controls WP={wp} NXE={nxe} CD={cd}"
+    );
+    if arch::platform::detect() == arch::platform::Platform::BareMetal {
+        *CHECKPOINT.lock() = Some(lines);
+    }
+}
+
+pub fn display_checkpoint() {
+    let snapshot = CHECKPOINT.lock().take();
+    if let Some(lines) = snapshot {
+        for line in lines {
+            crate::console::kernel_line(line.as_str());
+        }
+    }
 }
 
 /// Every gap or non-RAM region below the direct-map limit must be absent

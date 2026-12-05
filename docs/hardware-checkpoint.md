@@ -205,25 +205,51 @@ BIOS/CSM boot through GRUB2 Multiboot2; VGA text mode at 0xB8000; legacy
 8259 PIC and 8254 PIT; i8042 PS/2 keyboard (or USB legacy emulation);
 COM1 at 0x3F8 (optional); NX and CR0.WP available; firmware memory map with
 usable RAM below 4 GiB for the frame allocator on PDX-008H/HH (PDX-008M
-allocates RAM above 4 GiB too, programs IA32_PAT with CR0.CD/WBINVD, and
-reads the I/O APIC version register at 0xFEC00000 through the MMIO API);
+allocates RAM above 4 GiB too and programs IA32_PAT with CR0.CD/WBINVD;
+PDX-008M maps the IOAPIC range for metadata-only verification on hardware,
+with active register access restricted to QEMU TCG);
 single CPU (APs stay parked by firmware); no
 ACPI, APIC, HPET, PCI, USB or storage drivers.
 
 ## PDX-008M memory smoke (only after PDX-008M passes manager review)
 
 A separate PDX-008M hardware ISO will be prepared after review. On the
-i5-2520M (8 GiB, so RAM above 4 GiB exists) the extra things to record:
+i5-2520M (8 GiB, so RAM above 4 GiB exists), the first run is strictly
+observational and RAM-only for the PDX-008M memory/CPU checks. Existing
+early-boot VGA/serial output and PIC/PIT/PS/2 initialization remain unchanged;
+firmware and GRUB must read the USB boot medium to load the kernel.
 
-- COM1 or a photo of the boot lines `cpu: MAXPHYADDR=...` (expect 36 bits,
-  pat=true, 1g-pages as reported) and `memory: zones: ... Normal N KiB`
-  (Normal must be non-zero with 8 GiB installed).
+- The kernel performs no disk I/O; no storage driver is included.
+- No MTRR writes. PAT initialization follows the documented PAT sequence;
+  MTRRs remain as configured by firmware.
+- No DMA is started; the synthetic DMA-contract test touches only
+  kernel-owned RAM buffers and does not program a device.
+- No PCI probing or peripheral-device register reads are added by the
+  PDX-008M checks.
+- No active MMIO register access: the IOAPIC range is mapped and its
+  translation, permissions and memory-type reservation are inspected, then
+  unmapped without reading IOWIN, writing IOREGSEL, or substituting another
+  register. Active IOAPIC volatile access is limited to positively identified
+  QEMU TCG.
+- No intentional ring-0 fault in the normal boot. Kernel text/rodata
+  read-only aliases are verified by page-table/PTE audits; a kernel #PF would
+  be fatal and is not part of this hardware run.
+
+Extra things to record:
+
+- COM1 or a photo of boot telemetry: MAXPHYADDR (expect 36 bits), linear
+  width, NX/PAT/PGE/1 GiB-page capabilities (1 GiB pages detected but unused),
+  CR0.WP/CD, EFER.NXE, raw IA32_PAT, direct-map 2 MiB/4 KiB/1 GiB leaf
+  counts (1 GiB count must be zero), managed limit, highest managed frame,
+  Normal-zone size, and AP trampoline physical page.
+- `memory: zones: ... Normal N KiB` (Normal must be non-zero with 8 GiB).
 - That checkpoint 5 (address space) passes: the PDX-008M self-test (PAT,
-  >4 GiB frame, zones, contiguous, MMIO read of the IOAPIC version register,
-  audit, torture) runs right before it; a failure shows the red panic rows.
-- COM1/photo of the `memory modern: MMIO:` line (IOAPIC version and
-  redirection entries as the laptop reports them) and the `AP trampoline`
-  line.
+  >4 GiB frame, zones, contiguous, mapping-only MMIO audit, page-table audit,
+  and firmware-map torture) runs right before it; a failure shows the red
+  panic rows.
+- COM1/photo of the `MMIO mapping-only validation` and mapping metadata
+  lines, showing UC, supervisor, NX, no direct-map alias, reservation checks
+  and release. There is intentionally no IOAPIC version read on hardware.
 - `mem` lines 2-3 (discovered/managed/highest/MAXPHYADDR, free per zone).
 - `utest attack` (17 lines), `utest spawnloop 20`, `reboot`, `shutdown`.
 

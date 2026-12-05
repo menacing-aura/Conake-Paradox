@@ -71,6 +71,9 @@ PDX-008M memory checks (CPUID, PAT, zones, >4 GiB RAM, contiguous, MMIO,
 page-table reclamation, audit, torture): `tools/test-memory-modern.py`
 (defaults 128 MiB, 5 GiB, 5 GiB with 36-bit and 39-bit MAXPHYADDR, 8 GiB
 with the 1 GiB-page CPU flag; add `--memory 16384:qemu64,+pdpe1gb` etc.).
+`tools/test-memory-modern.py --bare-metal` disables QEMU's hypervisor CPUID
+bit to exercise the safe mapping-only MMIO branch; it is a branch-safety
+simulation, not a substitute for real hardware validation.
 
 Real-hardware checkpoint (PDX-008H): see `docs/hardware-checkpoint.md` for
 the test images, USB writing, firmware settings, expected screens and the
@@ -112,6 +115,8 @@ for profile in debug release; do
     tools/test-scheduler.py --stack-overflow
     tools/build-image.sh "$profile"
     tools/test-processes.py
+    tools/test-memory-modern.py
+    tools/test-memory-modern.py --bare-metal
     tools/test-shell.py                  # PDX-008 interactive session, then shutdown
     tools/test-shell.py --reboot         # PDX-008 short session, then reboot
     tools/test-shell.py --bare-metal     # PDX-008H: no hypervisor bit, shutdown only halts

@@ -172,6 +172,7 @@ fn start_userspace() {
     if !arch::x86_64::ps2_ok() {
         console::kernel_line("WARNING: no PS/2 keyboard controller; input unavailable");
     }
+    memory::modern::display_checkpoint();
     console::kernel_line("Boot checkpoints 1-7 passed");
     console::kernel_line("");
     console::kernel_line("Starting paradox-init...");

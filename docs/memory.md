@@ -398,7 +398,9 @@ accepted; linear width 48/57; LA57 recorded, not enabled). The entry
 address mask is `((1 << M) - 1) & !0xfff` (set at `paging::init`), every
 leaf target is checked (`PhysicalOutOfRange`), CR3 loads are checked
 (aligned, inside M), firmware entries and MMIO are clipped/checked. QEMU
-widths tested: 36, 39, 40.
+widths tested: 36, 39, 40. Synthetic decoder, mask, exclusive limit and
+above-width rejection checks cover 36, 39, 40, 46 and 48 bits without
+allocating large guests.
 
 ### Verification (tools/test-memory-modern.py)
 
@@ -416,11 +418,12 @@ Boot self-test `memory/modern.rs` plus `memory/torture.rs`:
   64 KiB; invalid requests rejected without allocation; drop frees.
 - Page tables: 64 map/unmap rounds reclaim 128 tables, each freed strictly
   after its invalidation; free frames and table count back to baseline.
-- MMIO: IOAPIC version register read through the volatile helpers (QEMU:
-  24 redirection entries), misaligned/out-of-bounds accesses rejected, WC
-  over UC rejected, same-type twin refcounted, page-straddling sub-page
-  mapping, MMIO near MAXPHYADDR above RAM, drop releases everything, invalid
-  requests and map_page aliases rejected.
+- MMIO: QEMU TCG alone writes IOREGSEL and reads IOWIN through volatile
+  helpers (24 redirection entries); all other platforms map the IOAPIC range
+  only and inspect translation/flags/reservations without device access.
+  Both paths test WC/UC conflict behavior, same-type reservation, page
+  straddling and near-MAXPHYADDR mapping metadata, drop/unmap cleanup,
+  invalid requests and map_page alias rejection.
 - Synthetic DMA contract: owned DMA32 ring/buffer with alignment and
   no-cross constraints, descriptors < 2^32 (no device).
 - Kernel-space audit (W^X, USER, registry cross-check, direct-map
@@ -447,9 +450,15 @@ also run on the unamended build.
 - Single CPU: shootdown abstraction only; held-lock set global.
 - MTRRs neither read nor changed; PAT types combine with firmware MTRRs.
 - No NUMA, hotplug, ACPI reclaim, IOMMU; no real DMA or PCI device yet
-  (DMA/MMIO contracts tested synthetically and with the IOAPIC register).
+  (DMA/MMIO contracts tested synthetically; IOAPIC register access is QEMU-TCG-only).
 - Contiguous search is linear first-fit.
-- QEMU verifies configuration, not cache timing; no hardware run yet.
+- QEMU verifies configuration, not cache timing; no hardware run yet. The
+  first PDX-008M hardware pass is observational and RAM-only for the memory
+  checks: the kernel performs no disk I/O, MTRR writes, DMA, PCI probing,
+  peripheral-register reads from these checks, active MMIO register access,
+  or intentional ring-0 fault. Existing early-boot VGA/serial and
+  PIC/PIT/PS/2 paths remain unchanged; firmware/GRUB reads the boot medium.
+  Text/rodata protection is verified by PTE inspection.
 
 ## Security invariants
 

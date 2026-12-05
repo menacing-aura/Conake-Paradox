@@ -139,6 +139,18 @@ pub unsafe fn init(caps: super::cpu::CpuCaps) -> PagingFeatures {
     }
 }
 
+/// Sample the live controls after paging and PAT initialization.
+pub fn protection_status() -> (bool, bool, bool) {
+    let cr0: u64;
+    let efer: u64;
+    // SAFETY: read-only queries in long mode at CPL0. EFER exists in long mode.
+    unsafe {
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        efer = rdmsr(EFER_MSR);
+    }
+    (cr0 & CR0_WP != 0, efer & EFER_NXE != 0, cr0 & CR0_CD != 0)
+}
+
 /// Current IA32_PAT value (0 when the CPU has no PAT).
 pub fn pat_msr() -> u64 {
     if PAT_ENABLED.load(Ordering::Relaxed) {
@@ -314,7 +326,11 @@ unsafe fn map_large_into(
 
 /// Reject physical addresses beyond the detected MAXPHYADDR.
 fn check_phys(last_byte: u64) -> Result<(), MapError> {
-    if last_byte & !(address_mask() | 0xfff) != 0 {
+    check_phys_with_mask(last_byte, address_mask())
+}
+
+pub(crate) fn check_phys_with_mask(last_byte: u64, entry_mask: u64) -> Result<(), MapError> {
+    if last_byte & !(entry_mask | 0xfff) != 0 {
         return Err(MapError::PhysicalOutOfRange);
     }
     Ok(())
