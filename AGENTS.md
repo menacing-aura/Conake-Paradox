@@ -29,8 +29,8 @@ The long-term target is an independent Paradox kernel, Paradox userspace, Parado
 
 Current kernel version is **v0.0.1**. PDX-002 through PDX-007 are approved
 and integrated in `dev/paradox-kernel-current` (`f67f4e6`). PDX-008
-(userspace foundation + shell) is in progress on
-`agent/hark/pdx-008-userspace-foundation`.
+(userspace foundation + shell) is done on
+`agent/hark/pdx-008-userspace-foundation` and awaits review.
 
 The repository currently contains:
 
@@ -185,7 +185,7 @@ Acceptance evidence:
 
 #### PDX-008 — Paradox Userspace Foundation + Shell
 - **Owner:** Hark (assigned by the project owner/manager, 2026-12-04)
-- **Status:** IN PROGRESS
+- **Status:** DONE — implemented and tested in QEMU (debug + release); awaiting manager review. Code commit `84a3ae8`; see handoff.
 - **Branch:** `agent/hark/pdx-008-userspace-foundation`
 - **Base:** `dev/paradox-kernel-current` @ `f67f4e62a9b3c633be3846f2fea350f4dd072cec` (PDX-007 integrated)
 
@@ -677,6 +677,87 @@ Recommended next step:
   the PDX-004 address-space migration phase 1 (remove the RWX identity alias
   for user address spaces), set TSS RSP0 per thread, and fix the syscall ABI
   in a design note before code (see docs/scheduler.md).
+```
+
+```text
+Milestone: PDX-008 — Paradox Userspace Foundation + Shell
+Branch: agent/hark/pdx-008-userspace-foundation
+  (from dev/paradox-kernel-current @ f67f4e6 = approved PDX-007 tip)
+Head commit: board commit 16511e0, code 84a3ae8; this handoff is the commit after it.
+  Use `git rev-parse origin/agent/hark/pdx-008-userspace-foundation` for the tip.
+Integration done first: fast-forwarded dev/paradox-kernel-current 3290149 -> f67f4e6
+  (PDX-007 approved tip, PDX-002..007 history preserved), full PDX-002..007
+  regression passed in debug and release, pushed. main untouched.
+Implemented (design: docs/userspace.md, ABI: docs/syscalls.md):
+  - abi/ (paradox-abi): ABI v2 numbers, errno, structs, limits, user layout.
+  - kernel/build.rs: builds user/ (same profile), ELF -> PXI1, embeds registry.
+  - process/: registry loader with W^X segments, args page, 8-page stack +
+    guard; process table; PID 1 reserved for init; spawn, exit, crash and
+    kill outcomes; zombies, WAIT (blocking/nonblocking), orphan re-parenting
+    to init; address space freed when the last thread is reaped; BRK heap
+    (grow-only, 512 pages); handle tables (console in/out/err, pipe ends);
+    bounded blocking pipes; privileges POWER and TTY_CONTROL; limits.
+  - sched/: Blocked state, WaitQueue (no lost wake-ups), sleep queue,
+    per-thread CPU ticks, kill marking, reschedule_if_idle; join blocks.
+  - console.rs + keyboard.rs: VGA terminal (ANSI subset) + COM2 mirror;
+    cooked/raw TTY; Ctrl+C kills the foreground program; US key decoder.
+  - syscall.rs: v1 unchanged; calls 5..22 added; every pointer validated
+    (canonical, private range, USER[+WRITABLE] on every page) before copying.
+  - power.rs: init-driven shutdown (QEMU PM1a 0x604/0xB004) and 8042 reset.
+  - user/: libparadox (entry, syscall wrappers, print!, args, brk allocator,
+    panic -> exit 101) and programs init, shell, hello, sysinfo, meminfo,
+    uptime, calc, bench, procdemo, wc, utest.
+  - Shell 0.1: raw-mode line editor (cursor, backspace, delete, home/end,
+    32-entry history, Ctrl+C, Ctrl+L), quotes/escapes/$?, `a | b`, builtins
+    help echo clear version uname about pid tid uptime mem ps threads sleep
+    history programs kill run exit shutdown reboot crash-test (+ panic-test
+    in debug builds); other words run registry programs in the foreground.
+Not redesigned: ring-3 entry, CR3/RSP0 switching, INT 0x80 convention.
+  Small extensions only: UserAddressSpace::map_zeroed/owned_frames, user
+  copies through validated physical aliases also allow read-only user pages
+  for registry programs (PDX-007 demo processes keep their old rule).
+Build commands:
+  cargo fmt --all -- --check
+  cargo build && cargo build --release           (needs a host `cc` for build.rs)
+  cargo clippy [--release] [--all-features] -- -D warnings   (4 runs)
+  user/: cargo fmt -- --check; cargo clippy [--release] --bins (see README)
+Test commands (both profiles): README "Verify PDX-002 through PDX-008", i.e.
+  the PDX-002..007 list plus tools/test-shell.py and tools/test-shell.py --reboot.
+Observed results (Hark sandbox, Debian 13 arm64 host, 2026-12-04):
+  Rust 1.100.1 stable; QEMU 10.0.13 (TCG, -machine pc, 128 MiB); GRUB 2.12-9+deb13u4.
+  fmt clean (kernel and user); debug and release builds 0 warnings; all
+  kernel and user clippy runs clean.
+  Debug and release, all PASS: PDX-002 boot; PDX-003 interrupts + fatal #GP;
+  PDX-004 memory (128 MiB, 2 GiB, 5 GiB) + unmapped #PF; PDX-005 heap + OOM;
+  PDX-006 scheduler (3 boots) + stack overflow; PDX-007 processes + user
+  faults; PDX-008 shell session + shutdown; PDX-008 shell + reboot.
+  Session evidence (debug): init spawned as pid=1 parent=0, shell parent=1;
+  CPU idles HLT/IF=1 while the shell blocks in READ; utest attack 13/13 PASS
+  (kernel read/write, exec stack/heap, write code, port I/O and CLI -> #GP,
+  bad syscall, kernel/unmapped/NULL/wrapping pointers -> EFAULT, unprivileged
+  POWER -> EPERM, heap limit -> ENOMEM, process bomb -> EAGAIN);
+  crash-test -> "Process 49 crashed: page fault at 0x0 (rip=..., error=0x5)";
+  utest spawnloop 20 -> free frames 31909 -> 31909, kernel heap 4928 -> 4928;
+  Ctrl+C ends a spinning program; only init and shell remain afterwards;
+  shutdown -> QEMU SHUTDOWN guest-shutdown; reboot -> guest-reset.
+Known limitations:
+  QEMU only (no ACPI table parsing; legacy PIC/PIT; one CPU). One thread per
+  process; no FPU/SSE state; grow-only heap; anonymous two-program pipes
+  only; kill but no signals; console output holds an IrqLock per 128-byte
+  chunk; null deref reports error=0x5 because the PDX-002 identity window is
+  still mapped supervisor-only in every address space (pending migration);
+  kernel P4 entries are copied when a process is created.
+Hardware assumptions: BIOS QEMU pc, VGA text at 0xB8000, PS/2 keyboard via
+  i8042, COM1/COM2 16550, PIIX4 PM1a at 0x604. Not tested on real hardware.
+Files changed: see `git show --stat 84a3ae8` (abi/, user/, kernel/build.rs,
+  kernel/src/{console.rs,keyboard.rs,main.rs,syscall.rs,memory/mod.rs,heap/mod.rs},
+  kernel/src/process/{mod,handle,image,pipe}.rs, kernel/src/sched/{mod,wait}.rs,
+  kernel/src/arch/x86_64/{interrupts,mod,paging,port,power}.rs,
+  tools/test-shell.py, docs/*, README.md, AGENTS.md).
+Recommended next step:
+  Manager review of agent/hark/pdx-008-userspace-foundation; if approved,
+  integrate into dev/paradox-kernel-current. Then PDX-009 (storage). Worth
+  scheduling soon: the identity-window removal and a real-hardware checkpoint.
 ```
 
 ### Coordination rules
