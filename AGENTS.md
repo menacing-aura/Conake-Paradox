@@ -162,6 +162,25 @@ Acceptance gate:
 - thread exit reclaims its stack
 - no userspace, syscalls, or process isolation (PDX-007)
 
+#### PDX-007 — Processes + syscalls
+- **Owner:** Codex + GitHub Copilot continuation
+- **Status:** APPROVED — Ring 3, isolated address spaces, syscall ABI, pointer validation, and user-fault isolation reviewed
+- **Branch:** `agent/codex/pdx-007-processes-syscalls`
+- **Verified remote head before manager doc fixes:** `acce8a8315cc00e82a2de5e0ff4e973284f01522`
+
+Goal:
+- separate user processes/address spaces
+- real CPL3 execution
+- CR3 + TSS RSP0 switching
+- small documented syscall ABI
+- isolate user faults from kernel faults
+
+Acceptance evidence:
+- full PDX-002 through PDX-007 debug/release QEMU regression matrix passed
+- two-process userspace execution verified
+- intentional user-fault isolation verified
+- process/syscall documentation added
+
 ### Critic review backlog — Grok review notes
 
 These items come from the designated adversarial review of the Paradox architecture. Treat them as constraints and future fix requirements, not as proof of bugs unless verified against code/tests.
