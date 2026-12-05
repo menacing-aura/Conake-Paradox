@@ -1,8 +1,15 @@
-ENTRY(_start)
+ENTRY(_paradox_boot32)
 
 SECTIONS
 {
     . = 1M;
+
+    /* Multiboot2 header first so it lands within the first 32 KiB of the file. */
+    .boot : ALIGN(8)
+    {
+        KEEP(*(.multiboot2))
+        *(.text.boot32)
+    }
 
     .text : ALIGN(4K)
     {
