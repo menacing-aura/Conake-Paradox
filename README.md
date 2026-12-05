@@ -4,7 +4,7 @@ Conake Paradox OS is a private, experimental operating system built from scratch
 
 It is **not a Linux distribution**. The project starts with an independent x86_64 kernel and will grow into its own userspace, graphics stack, package format, app platform, and Paradox Shell.
 
-## Current milestone — PDX-003
+## Current milestone — PDX-004
 
 - [x] Freestanding Rust kernel source
 - [x] VGA text output primitive
@@ -14,7 +14,7 @@ It is **not a Linux distribution**. The project starts with an independent x86_6
 - [x] COM1 serial debug output, tested in QEMU
 - [x] Kernel GDT/TSS, IDT, and recoverable breakpoint, tested in QEMU
 - [x] Legacy PIC, PIT timer, and PS/2 keyboard interrupts, tested in QEMU
-- [ ] Physical + virtual memory managers
+- [x] Boot memory map, physical frame allocator, 4 KiB virtual map/unmap, tested in QEMU (see docs/memory.md)
 - [ ] Kernel heap
 - [ ] Userspace + syscalls
 - [ ] Graphical compositor
@@ -51,7 +51,7 @@ tools/run-qemu.sh                # VGA window + COM1 on this terminal
 tools/run-qemu.sh --headless      # COM1 output in the terminal
 ```
 
-## Verify PDX-002 and PDX-003
+## Verify PDX-002, PDX-003 and PDX-004
 
 Run the boot smoke test, the interrupt and keyboard test, and the fatal
 exception test against both profiles.
@@ -62,14 +62,26 @@ cargo build
 cargo build --release
 cargo clippy
 
+cargo clippy --all-features -- -D warnings
+
 for profile in debug release; do
     tools/build-image.sh "$profile"
     tools/test-boot.sh
     tools/test-interrupts.py
+    tools/test-memory.py                 # PDX-004, at 128 MiB, 2 GiB and 5 GiB
     tools/build-image.sh "$profile" --fatal
     tools/test-interrupts.py --fatal
+    tools/build-image.sh "$profile" --memory-fault
+    tools/test-memory.py --unmapped-fault
 done
 ```
+
+The PDX-004 memory test checks the boot memory-map summary and every line of
+the memory self-test (allocator, reserved-region audit, map/unmap, TLB
+invalidation, flag encodings), then confirms the timer, keyboard IRQ and HLT
+idle still work. The memory-fault ISO reads the page the self-test unmapped
+and must take a page fault with CR2 set to that address. Design, migration
+plan and assumptions: `docs/memory.md`.
 
 The boot smoke test checks COM1 and the VGA text buffer. The headless
 interrupt test uses QEMU Machine Protocol (QMP) to inject A and B presses
@@ -89,6 +101,9 @@ Observed COM1 output for the normal test (the Multiboot2 info address varies)
 [paradox] breakpoint handler entered
 [paradox] breakpoint test: PASS
 [paradox] interrupts initialized
+[paradox] memory: ...                     (memory map and summary, see docs/memory.md)
+[paradox] memory test: ...                (one line per check group)
+[paradox] memory test: PASS
 [paradox] idle: interrupts enabled
 [paradox] timer alive
 [paradox] key: A

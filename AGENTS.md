@@ -103,8 +103,9 @@ Acceptance gate:
 
 #### PDX-004 — Physical + virtual memory managers
 - **Owner:** Hark
-- **Status:** READY — branch from the latest tip of `dev/paradox-kernel-current`
-- **Planned branch:** `agent/hark/pdx-004-memory`
+- **Status:** DONE (tested in QEMU), AWAITING MANAGER REVIEW — see PDX-004 handoff below
+- **Branch:** `agent/hark/pdx-004-memory`
+- **Base:** `dev/paradox-kernel-current` @ `eca4108`
 
 Goal:
 - consume the boot-provided memory map correctly
@@ -121,7 +122,7 @@ Acceptance gate:
 
 #### PDX-005 — Kernel heap
 **Owner:** Codex  
-**Status:** BLOCKED ON PDX-004  
+**Status:** BLOCKED ON PDX-004 REVIEW (interfaces listed in docs/memory.md)  
 **Planned branch:** `agent/codex/pdx-005-kernel-heap`
 
 Goal:
@@ -318,6 +319,117 @@ Recommended next step:
   reviewed integration commit.
 ```
 
+```text
+Milestone: PDX-004 — Physical + virtual memory management
+Branch: agent/hark/pdx-004-memory (from dev/paradox-kernel-current @ eca4108)
+Head commit: code 00185cd + 317a3b0; this handoff is the commit after them.
+  Use `git rev-parse origin/agent/hark/pdx-004-memory` for the tip.
+Implemented:
+  - boot/multiboot2.rs: validated Multiboot2 parser; only boot/ sees MB2 data.
+  - memory/map.rs: Paradox MemoryMap (sorted, disjoint, merged RegionKinds).
+  - memory/frame.rs: 4 KiB bitmap frame allocator; allocate/free/allocate_below.
+  - memory/vm.rs + arch/x86_64/paging.rs: map_page/unmap_page/translate,
+    PageFlags, MapMode, INVLPG, EFER.NXE + CR0.WP.
+  - sync.rs: IrqLock. memory/selftest.rs: deterministic boot self-test.
+  - tools/test-memory.py, build-image.sh --memory-fault, feature test-unmapped-access.
+  - Linker/boot.s export kernel image, boot page table and boot stack bounds.
+  - VGA row 8: "Memory: N MiB usable."
+Memory-map design:
+  Boot adapter -> raw RegionList; kernel adds overlays (legacy 0..1 MiB, kernel
+  image, boot page tables, boot stack, boot info). Boundary sweep gives each byte
+  the highest-priority kind; Usable is lowest so it never wins an overlap; holes
+  are never usable. Malformed MB2 data -> BootInfoError -> COM1 panic.
+  UEFI can fill the same RegionList. Details: docs/memory.md.
+Allocator design:
+  1 bit per 4 KiB frame below 4 GiB (128 KiB .bss). Only frames wholly inside
+  Usable regions are set. Lowest-first; free() revalidates against the map
+  (NotAllocatable) and bitmap (DoubleFree); lowest freed frame reused next.
+  Page-table frames allocated below the 1 GiB physical window. No buddy allocator.
+Page-table design:
+  Arch-neutral PageFlags (WRITABLE, EXECUTABLE, USER, NO_CACHE, GLOBAL; default
+  read-only/NX/supervisor) encoded only in paging.rs. 4-level walk; intermediates
+  PRESENT|RW (+US only for user leaves, never NX). translate reports effective
+  flags across levels and 4K/2M/1G size. No silent overwrite (MapMode::Replace
+  required), huge pages never split, INVLPG on every leaf change.
+Identity-map migration:
+  Phase 0 (now): 0..1 GiB 2 MiB identity map untouched and used as the physical
+  window; vm API refuses addresses < 1 GiB (ProtectedRange). Phase 1: large-page
+  API, fresh P4 with higher-half direct map + per-section kernel mappings,
+  CR3 switch, window offset moved, identity map dropped. Phase 2: reclaim boot
+  info / boot page tables / boot stack. Full plan: docs/memory.md.
+Security invariants:
+  Reserved/kernel/boot/legacy/ACPI/bad frames never enter or re-enter the pool;
+  double free rejected; W^X enforced; user vs supervisor distinct; CR0.WP on;
+  NX on (non-exec mappings fail if NX is missing); no implicit overwrite or
+  huge-page split; invalid requests fail with specific errors.
+Build commands:
+  cargo fmt --all -- --check
+  cargo build && cargo build --release
+  cargo clippy && cargo clippy --all-features -- -D warnings
+Test commands:
+  for profile in debug release; do
+      tools/build-image.sh "$profile"
+      tools/test-boot.sh
+      tools/test-interrupts.py
+      tools/test-memory.py                 # -m 128M, 2048M, 5120M
+      tools/build-image.sh "$profile" --fatal
+      tools/test-interrupts.py --fatal
+      tools/build-image.sh "$profile" --memory-fault
+      tools/test-memory.py --unmapped-fault
+  done
+Observed results (Hark sandbox, Debian 13 arm64 host, 2026-12-04):
+  Rust 1.100.1 stable; QEMU 10.0.13 (TCG, -machine pc); GRUB 2.12-9+deb13u4.
+  fmt: clean. build debug/release: 0 warnings. clippy and
+  clippy --all-features -D warnings: clean.
+  Debug and release, all PASS: PDX-002 boot test; PDX-003 interrupts and
+  keyboard test; PDX-003 fatal exception test; PDX-004 memory management test
+  (128 MiB, 2048 MiB, 5120 MiB); PDX-004 unmapped-access fault test.
+  128 MiB debug COM1 excerpt:
+    memory: multiboot2 info 0x11b298-0x11b8c0, 7 firmware entries
+    memory: discovered=12713920 KiB firmware-usable=130559 KiB usable=129528 KiB
+            reserved=12583361 KiB withheld=1031 KiB
+    memory: allocatable frames=32382 (129528 KiB) untracked-above-4GiB=0 KiB
+    memory: paging cr3=0x12b000 nx=true wp=true
+    memory test: reserved audit: 666 protected/non-usable frames checked, 0 allocatable
+    memory test: allocated 64 distinct usable frames 0x162000..0x1a1000
+    memory test: free + reuse: PASS (lowest freed frame 0x162000 handed out again)
+    memory test: drain: 32382 frames allocated, none protected, exhaustion returns None, all restored
+    memory test: map 0xffffc00000000000 -> 0x162000 (4 KiB, RW, NX, supervisor): data visible both ways
+    memory test: overwrite refused; explicit replace -> 0x163000 visible immediately (TLB invalidated)
+    memory test: unmap returned 0x163000; translate reports NotMapped; second unmap rejected
+    memory test: test consumed 32382 frames at peak, 3 retained as page tables
+    memory test: PASS
+    idle: interrupts enabled / timer alive / key: A
+  2048 MiB: 523902 frames drained. 5120 MiB: 786046 frames tracked,
+  2097152 KiB above 4 GiB reported untracked.
+  Unmapped-access fault: debug "page fault vector=14 error=0x0 rip=0x115fb9
+  cr2=0xffffc00000000000", release rip=0x105daf; both halted with IF=0.
+  Note: GRUB placed the MB2 info in padding inside the kernel's page range
+  (0x11b298); it is reserved either way (BootInfo outranks KernelImage).
+Known limitations:
+  Intermediate page tables are never reclaimed; MB2 info, boot page tables and
+  boot stack are never released; no large-page or multi-frame contiguous
+  allocation API yet; RAM above 4 GiB untracked; allocate_below is a linear
+  scan; the self-test (incl. a full-pool drain) runs on every boot and should
+  move behind a feature once a test harness exists; single CPU only.
+Hardware assumptions:
+  BIOS + GRUB Multiboot2 only; MB2 info and page-table frames below 1 GiB;
+  kernel at 1 MiB identity-mapped; CPU has NX; 0..1 MiB withheld wholesale;
+  52-bit physical mask (MAXPHYADDR not read); no TLB shootdown; PAT not set.
+  Not tested on real hardware. QEMU-only facts listed in docs/memory.md.
+Files changed:
+  .gitignore, kernel/Cargo.toml, kernel/linker.ld, kernel/src/main.rs,
+  kernel/src/sync.rs (new), kernel/src/boot/ (new), kernel/src/memory/ (new),
+  kernel/src/arch/x86_64/{boot.s,mod.rs,paging.rs (new)},
+  tools/build-image.sh, tools/test-memory.py (new), docs/memory.md (new),
+  README.md, AGENTS.md
+Recommended next step:
+  Manager review of agent/hark/pdx-004-memory. If approved, merge into
+  dev/paradox-kernel-current and release PDX-005 (Codex): build the heap on
+  allocate_frame + vm::map_page in a dedicated higher-half range (not < 1 GiB),
+  WRITABLE only (NX). Then schedule the real-hardware validation milestone.
+```
+
 ### Coordination rules
 
 1. Work from the latest verified predecessor milestone.
@@ -368,19 +480,33 @@ The project manager will review the actual branch before marking the next task R
 │       │       ├── interrupts.rs
 │       │       ├── interrupts.s
 │       │       ├── mod.rs
+│       │       ├── paging.rs  # x86_64 page-table mechanics (PDX-004)
 │       │       ├── pic.rs
 │       │       ├── pit.rs
 │       │       ├── port.rs
 │       │       └── ps2.rs
+│       ├── boot/
+│       │   ├── mod.rs
+│       │   └── multiboot2.rs  # boot-protocol adapter -> Paradox RegionList
 │       ├── keyboard.rs
 │       ├── main.rs
+│       ├── memory/
+│       │   ├── frame.rs       # 4 KiB bitmap frame allocator
+│       │   ├── map.rs         # Paradox memory map (RegionKind)
+│       │   ├── mod.rs         # init, physical window, public API
+│       │   ├── selftest.rs    # deterministic boot memory checks
+│       │   └── vm.rs          # arch-neutral map/unmap/translate
 │       ├── serial.rs
+│       ├── sync.rs            # interrupt-safe spin lock
 │       └── vga.rs
+├── docs/
+│   └── memory.md              # PDX-004 design, migration plan, assumptions
 ├── tools/
 │   ├── build-image.sh
 │   ├── run-qemu.sh
 │   ├── test-boot.sh
-│   └── test-interrupts.py
+│   ├── test-interrupts.py
+│   └── test-memory.py
 ├── .gitignore
 ├── AGENTS.md
 ├── Cargo.lock
