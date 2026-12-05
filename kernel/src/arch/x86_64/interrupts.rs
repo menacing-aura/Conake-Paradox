@@ -72,18 +72,18 @@ impl Gate {
             offset_high: (address >> 32) as u32,
             reserved: 0,
         }
+    }
 
-        fn user_interrupt(handler: unsafe extern "C" fn()) -> Self {
-            let address = handler as usize;
-            Self {
-                offset_low: address as u16,
-                selector: gdt::CODE_SELECTOR,
-                ist: 0,
-                attributes: 0xee,
-                offset_middle: (address >> 16) as u16,
-                offset_high: (address >> 32) as u32,
-                reserved: 0,
-            }
+    fn user_interrupt(handler: unsafe extern "C" fn()) -> Self {
+        let address = handler as usize;
+        Self {
+            offset_low: address as u16,
+            selector: gdt::CODE_SELECTOR,
+            ist: 0,
+            attributes: 0xee,
+            offset_middle: (address >> 16) as u16,
+            offset_high: (address >> 32) as u32,
+            reserved: 0,
         }
     }
 }
@@ -121,9 +121,7 @@ pub(super) unsafe fn load() {
     let table = (&raw mut IDT.0).cast::<Gate>();
     // SAFETY: IDT is writable during load and 0x80 is the ring-3 syscall gate.
     unsafe {
-        table
-            .add(0x80)
-            .write(Gate::user_interrupt(paradox_syscall));
+        table.add(0x80).write(Gate::user_interrupt(paradox_syscall));
     }
 
     let pointer = gdt::TablePointer::new(&raw const IDT);
@@ -198,7 +196,9 @@ extern "C" fn dispatch(frame: &mut InterruptFrame) {
             let fault_address = if vector == 14 {
                 let address: u64;
                 // SAFETY: reading CR2 in ring 0 is valid for a page fault.
-                unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+                unsafe {
+                    asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags))
+                };
                 Some(address)
             } else {
                 None

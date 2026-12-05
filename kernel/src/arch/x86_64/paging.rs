@@ -6,11 +6,14 @@
 
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::memory;
 use crate::memory::frame::PhysFrame;
-use crate::memory::vm::{MapError, MapMode, PageFlags, PageSize, Translation, UnmapError, PAGE_SIZE};
+use crate::memory::vm::{
+    MapError, MapMode, PageFlags, PageSize, Translation, UnmapError, PAGE_SIZE,
+};
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
@@ -250,7 +253,16 @@ pub unsafe fn map_4k(
     mode: MapMode,
 ) -> Result<(), MapError> {
     // SAFETY: the caller holds the page-table lock for this active root.
-    unsafe { map_in(active_root(), virt, frame, flags, mode, memory::allocate_page_table_frame) }?;
+    unsafe {
+        map_in(
+            active_root(),
+            virt,
+            frame,
+            flags,
+            mode,
+            memory::allocate_page_table_frame,
+        )
+    }?;
     // Active translations can be cached, including paging-structure entries.
     invalidate(virt);
     Ok(())
@@ -336,13 +348,13 @@ impl UserAddressSpace {
             owned: Vec::new(),
         };
         let root = space.root_phys();
-        // SAFETY: the new root is exclusively owned. Never copy the original
-        // low-half entries: they include the full bootstrap identity window.
-        // The high half shares already established kernel subtrees, and
-        // clearing U/S at the P4 prevents their exposure to ring 3.
+        // SAFETY: the new root is exclusively owned. P4 slot 1 is reserved for
+        // private process mappings. Copy P4 slot 0 for the kernel identity
+        // window, and slots 256+ for kernel high mappings; clear USER at every
+        // shared P4 entry so ring 3 cannot reach supervisor-only mappings.
         unsafe {
             for index in 0..ENTRIES {
-                let entry = if index >= ENTRIES / 2 {
+                let entry = if index == 0 || index >= ENTRIES / 2 {
                     table(kernel_root).add(index).read_volatile() & !USER
                 } else {
                     0

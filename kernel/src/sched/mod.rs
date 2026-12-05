@@ -20,15 +20,15 @@ pub mod selftest;
 pub mod stack;
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::x86_64::{self as arch, context};
+use crate::process::Process;
 use crate::serial::Serial;
 use crate::sync::IrqLock;
-use crate::process::Process;
 use stack::{KernelStack, StackError};
 
 /// Timer ticks (PIT, ~100 Hz) a thread may run before it is preempted.
@@ -249,7 +249,9 @@ fn schedule(preempted: bool) {
         let next_root = incoming
             .process
             .as_ref()
-            .map_or(crate::arch::x86_64::paging::kernel_root_phys(), |process| process.root());
+            .map_or(crate::arch::x86_64::paging::kernel_root_phys(), |process| {
+                process.root()
+            });
         let next_rsp0 = incoming
             ._stack
             .as_ref()

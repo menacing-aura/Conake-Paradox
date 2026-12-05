@@ -106,15 +106,7 @@ pub unsafe fn switch(save: *mut u64, next: u64) {
 /// with at least 80 bytes available.
 pub unsafe fn prepare_stack(top: u64, entry: usize, arg: usize) -> u64 {
     // SAFETY: the caller supplies the new thread's writable stack top.
-    unsafe {
-        prepare_context(
-            top,
-            entry as u64,
-            arg as u64,
-            0,
-            paradox_thread_trampoline,
-        )
-    }
+    unsafe { prepare_context(top, entry as u64, arg as u64, 0, paradox_thread_trampoline) }
 }
 
 /// Build a switch frame that will enter a freshly created user address space.
@@ -137,7 +129,7 @@ unsafe fn prepare_context(
 ) -> u64 {
     // Matches the pop order in paradox_switch_context, lowest address first.
     let frame: [u64; 10] = [
-        0,                              // r15
+        0, // r15
         r14,
         r13,
         r12,
