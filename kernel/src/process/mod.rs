@@ -77,7 +77,7 @@ impl Process {
         ])
         .map_err(CreateError::Mapping)?;
         let id = NEXT_PID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| CreateError::NoPid)?;
         Ok(Arc::new(Self { id, address_space }))
     }
@@ -94,6 +94,13 @@ impl Process {
         self.address_space.translate(address)
     }
 
+    pub(crate) fn data_phys(&self) -> Option<u64> {
+        match self.translate(DATA_BASE) {
+            Translation::Mapped { phys, .. } => Some(phys),
+            _ => None,
+        }
+    }
+
     /// Copy from a process on the kernel CR3. Check all required pages before
     /// reading anything, then use their physical-window aliases. Private user
     /// mappings are immutable after creation.
@@ -106,7 +113,7 @@ impl Process {
             .checked_add(destination.len() as u64)
             .ok_or(UserMemoryError::InvalidRange)?;
         if !paging::is_canonical(address)
-            || !(CODE_BASE..STACK_TOP).contains(&address)
+            || !(DATA_BASE..STACK_TOP).contains(&address)
             || end > STACK_TOP
         {
             return Err(UserMemoryError::InvalidRange);
@@ -132,6 +139,9 @@ impl Process {
             return Err(UserMemoryError::Unmapped);
         };
         if !flags.contains(PageFlags::USER) {
+            return Err(UserMemoryError::SupervisorPage);
+        }
+        if !flags.contains(PageFlags::WRITABLE) {
             return Err(UserMemoryError::SupervisorPage);
         }
         // Present user pages have read access on the reference x86_64 paging

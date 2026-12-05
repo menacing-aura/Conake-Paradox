@@ -10,6 +10,7 @@ use crate::{keyboard, serial};
 global_asm!(
     include_str!("interrupts.s"),
     timer = const pic::TIMER_VECTOR,
+    syscall_vector = const 0x80,
     keyboard = const pic::KEYBOARD_VECTOR,
     master_spurious = const pic::SPURIOUS_MASTER_VECTOR,
     slave_spurious = const pic::SPURIOUS_SLAVE_VECTOR,
@@ -28,6 +29,7 @@ extern "C" {
     fn paradox_stack_fault();
     fn paradox_general_protection();
     fn paradox_page_fault();
+    fn paradox_syscall();
     fn paradox_timer_irq();
     fn paradox_keyboard_irq();
     fn paradox_pic_master_spurious();
@@ -70,6 +72,19 @@ impl Gate {
             offset_high: (address >> 32) as u32,
             reserved: 0,
         }
+
+        fn user_interrupt(handler: unsafe extern "C" fn()) -> Self {
+            let address = handler as usize;
+            Self {
+                offset_low: address as u16,
+                selector: gdt::CODE_SELECTOR,
+                ist: 0,
+                attributes: 0xee,
+                offset_middle: (address >> 16) as u16,
+                offset_high: (address >> 32) as u32,
+                reserved: 0,
+            }
+        }
     }
 }
 
@@ -91,6 +106,7 @@ pub(super) unsafe fn load() {
         (12, paradox_stack_fault, 0),
         (13, paradox_general_protection, 0),
         (14, paradox_page_fault, 0),
+        (0x80, paradox_syscall, 0),
         (pic::TIMER_VECTOR, paradox_timer_irq, 0),
         (pic::KEYBOARD_VECTOR, paradox_keyboard_irq, 0),
         (pic::SPURIOUS_MASTER_VECTOR, paradox_pic_master_spurious, 0),
@@ -101,6 +117,13 @@ pub(super) unsafe fn load() {
         table
             .add(usize::from(vector))
             .write(Gate::interrupt(handler, ist));
+    }
+    let table = (&raw mut IDT.0).cast::<Gate>();
+    // SAFETY: IDT is writable during load and 0x80 is the ring-3 syscall gate.
+    unsafe {
+        table
+            .add(0x80)
+            .write(Gate::user_interrupt(paradox_syscall));
     }
 
     let pointer = gdt::TablePointer::new(&raw const IDT);
@@ -120,17 +143,39 @@ pub(super) fn trigger_test_fault() {
     unsafe { asm!("mov ds, ax", in("ax") 0xfff8_u16, options(nostack, preserves_flags)) };
 }
 
-// First three slots of the frame normalized by interrupts.s.
+/// Layout established by interrupts.s: ten pushed GPRs, then vector/error,
+/// and the hardware interrupt frame.
 #[repr(C)]
-struct InterruptFrame {
-    vector: u64,
-    error: u64,
-    rip: u64,
+pub struct InterruptFrame {
+    pub rbx: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
 }
 
-extern "C" fn dispatch(frame: &InterruptFrame) {
+impl InterruptFrame {
+    pub fn cpl(&self) -> u64 {
+        self.cs & 3
+    }
+}
+
+extern "C" fn dispatch(frame: &mut InterruptFrame) {
     let vector = frame.vector as u8;
     match vector {
+        0x80 => crate::syscall::dispatch(frame),
         3 => serial::write_str("[paradox] breakpoint handler entered\n"),
         pic::TIMER_VECTOR => {
             let alive = pit::tick();
@@ -149,6 +194,17 @@ extern "C" fn dispatch(frame: &InterruptFrame) {
             }
         }
         pic::SPURIOUS_MASTER_VECTOR | pic::SPURIOUS_SLAVE_VECTOR => pic::handle_spurious(vector),
+        _ if frame.cpl() == 3 => {
+            let fault_address = if vector == 14 {
+                let address: u64;
+                // SAFETY: reading CR2 in ring 0 is valid for a page fault.
+                unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+                Some(address)
+            } else {
+                None
+            };
+            crate::syscall::user_fault(frame, fault_address)
+        }
         _ => fatal_exception(frame),
     }
 }

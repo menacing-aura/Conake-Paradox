@@ -21,12 +21,14 @@ pub mod stack;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use alloc::sync::Arc;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::x86_64::{self as arch, context};
 use crate::serial::Serial;
 use crate::sync::IrqLock;
+use crate::process::Process;
 use stack::{KernelStack, StackError};
 
 /// Timer ticks (PIT, ~100 Hz) a thread may run before it is preempted.
@@ -54,6 +56,7 @@ struct Thread {
     /// Owned for its `Drop` (unmap + free). `None` for idle, which keeps
     /// running on the bootstrap stack.
     _stack: Option<KernelStack>,
+    process: Option<Arc<Process>>,
     /// Times this thread was switched in.
     switch_ins: u64,
     /// Times this thread was switched out by the timer (not voluntarily).
@@ -98,6 +101,7 @@ pub fn init() {
         state: State::Running,
         saved_rsp: 0,
         _stack: None,
+        process: None,
         switch_ins: 1,
         preemptions: 0,
     })));
@@ -128,6 +132,7 @@ pub fn spawn(name: &'static str, entry: ThreadEntry, arg: usize) -> Result<Threa
         state: State::Ready,
         saved_rsp,
         _stack: Some(stack),
+        process: None,
         switch_ins: 0,
         preemptions: 0,
     }));
@@ -151,10 +156,54 @@ pub fn spawn(name: &'static str, entry: ThreadEntry, arg: usize) -> Result<Threa
     Ok(id)
 }
 
+/// Create a scheduled ring-3 thread owned by `process`.
+pub fn spawn_user(
+    name: &'static str,
+    process: Arc<Process>,
+    entry: u64,
+    user_stack_top: u64,
+) -> Result<ThreadId, SpawnError> {
+    if !STARTED.load(Ordering::Acquire) {
+        return Err(SpawnError::NotInitialized);
+    }
+    let stack = KernelStack::new().map_err(SpawnError::Stack)?;
+    // SAFETY: the stack is freshly mapped and unused.
+    let saved_rsp =
+        unsafe { context::prepare_user_stack(stack.top(), entry, user_stack_top, process.root()) };
+    let mut thread = Some(Box::new(Thread {
+        id: 0,
+        name,
+        state: State::Ready,
+        saved_rsp,
+        _stack: Some(stack),
+        process: Some(process),
+        switch_ins: 0,
+        preemptions: 0,
+    }));
+
+    let mut guard = SCHEDULER.lock();
+    let scheduler = guard.as_mut().ok_or(SpawnError::NotInitialized)?;
+    let id = scheduler.next_id;
+    if let Some(new) = thread.as_mut() {
+        new.id = id;
+    }
+    if let Some(slot) = scheduler.threads.iter_mut().find(|slot| slot.is_none()) {
+        *slot = thread.take();
+    } else if scheduler.threads.len() < MAX_THREADS {
+        scheduler.threads.push(thread.take());
+    }
+    if thread.is_some() {
+        drop(guard);
+        return Err(SpawnError::TooManyThreads);
+    }
+    scheduler.next_id += 1;
+    Ok(id)
+}
+
 /// Pick the next thread and switch to it. Interrupts must be disabled.
 /// `preempted` records that the outgoing thread did not give up the CPU.
 fn schedule(preempted: bool) {
-    let (save, next) = {
+    let (save, next, next_root, next_rsp0) = {
         let mut guard = SCHEDULER.lock();
         let Some(scheduler) = guard.as_mut() else {
             return;
@@ -197,12 +246,24 @@ fn schedule(preempted: bool) {
         incoming.state = State::Running;
         incoming.switch_ins += 1;
         let next_rsp = incoming.saved_rsp;
+        let next_root = incoming
+            .process
+            .as_ref()
+            .map_or(crate::arch::x86_64::paging::kernel_root_phys(), |process| process.root());
+        let next_rsp0 = incoming
+            ._stack
+            .as_ref()
+            .map_or(None, |stack| Some(stack.top()));
         let save: *mut u64 = match scheduler.threads[current].as_mut() {
             Some(outgoing) => &mut outgoing.saved_rsp,
             None => panic!("current thread slot is empty"),
         };
-        (save, next_rsp)
+        (save, next_rsp, next_root, next_rsp0)
     };
+    crate::arch::x86_64::paging::switch_root(next_root);
+    // SAFETY: the incoming kernel stack belongs to the selected thread and is
+    // mapped supervisor-only. None selects the idle bootstrap fallback.
+    unsafe { crate::arch::x86_64::set_rsp0(next_rsp0) };
     // SAFETY: interrupts are disabled (caller contract); the lock is
     // released; `save` points into a boxed Thread that cannot be reaped while
     // it is current; `next` was saved by a switch or by prepare_stack.
@@ -256,6 +317,10 @@ pub fn ticks() -> u64 {
 
 pub fn current_id() -> ThreadId {
     with_current(|thread| thread.id)
+}
+
+pub fn current_process() -> Option<Arc<Process>> {
+    with_current(|thread| thread.process.clone())
 }
 
 fn with_current<R>(f: impl FnOnce(&mut Thread) -> R) -> R {

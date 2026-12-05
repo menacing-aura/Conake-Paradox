@@ -28,6 +28,7 @@ with_error paradox_segment_not_present, 11
 with_error paradox_stack_fault, 12
 with_error paradox_general_protection, 13
 with_error paradox_page_fault, 14
+without_error paradox_syscall, {syscall_vector}
 without_error paradox_timer_irq, {timer}
 without_error paradox_keyboard_irq, {keyboard}
 without_error paradox_pic_master_spurious, {master_spurious}
@@ -47,7 +48,7 @@ without_error paradox_pic_slave_spurious, {slave_spurious}
     pushq %r11
     pushq %rbx
     movq %rsp, %rbx
-    leaq 80(%rbx), %rdi             # &InterruptFrame above the ten saved GPRs
+    movq %rbx, %rdi                 # &InterruptFrame at the ten saved GPRs
     andq $-16, %rsp                # SysV stack alignment before CALL
     cld                            # SysV expects DF=0; IRETQ restores RFLAGS
     call {dispatch}

@@ -28,6 +28,7 @@ const EFER_NXE: u64 = 1 << 11;
 const CR0_WP: u64 = 1 << 16;
 
 static NX_ENABLED: AtomicBool = AtomicBool::new(false);
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug)]
 pub struct PagingFeatures {
@@ -42,6 +43,7 @@ pub struct PagingFeatures {
 /// Bootstrap CPU, during early init. The bootstrap map sets no NX bits and
 /// maps everything writable, so enabling both is behavior-preserving.
 pub unsafe fn init() -> PagingFeatures {
+    KERNEL_ROOT.store(active_root(), Ordering::Relaxed);
     let (_, _, _, edx) = super::cpuid(0x8000_0001);
     let no_execute = edx & (1 << 20) != 0;
     unsafe {
@@ -90,6 +92,23 @@ fn active_root() -> u64 {
 /// Physical address of the active top-level table (for diagnostics).
 pub fn active_root_phys() -> u64 {
     active_root()
+}
+
+pub fn kernel_root_phys() -> u64 {
+    KERNEL_ROOT.load(Ordering::Relaxed)
+}
+
+/// Switch the active address space. `root` is a P4 physical address.
+pub fn switch_root(root: u64) {
+    // SAFETY: all roots published here contain valid supervisor mappings,
+    // and CR3 is switched only with interrupts disabled.
+    unsafe {
+        asm!(
+            "mov cr3, {}",
+            in(reg) root,
+            options(nostack, preserves_flags)
+        );
+    }
 }
 
 fn invalidate(virt: u64) {

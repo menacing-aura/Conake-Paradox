@@ -9,6 +9,8 @@ mod pit;
 pub mod port;
 mod ps2;
 
+pub use interrupts::InterruptFrame;
+
 // The 32-bit -> 64-bit entry trampoline. See boot.s for details.
 core::arch::global_asm!(include_str!("boot.s"), options(att_syntax));
 
@@ -110,6 +112,16 @@ pub unsafe fn init_interrupts() {
     }
     pic::enable_timer_and_keyboard();
     crate::serial::write_str("[paradox] interrupts initialized\n");
+}
+
+/// Set RSP0 in the TSS for the incoming thread.
+///
+/// # Safety
+/// Call on the bootstrap CPU while interrupts are disabled. `top`, when
+/// supplied, must point to the top of that thread's mapped kernel stack.
+pub unsafe fn set_rsp0(top: Option<u64>) {
+    // SAFETY: the caller provides a valid mapped kernel stack or None for idle.
+    unsafe { gdt::set_rsp0(top) };
 }
 
 /// Enable maskable interrupts and halt until the next one arrives.
