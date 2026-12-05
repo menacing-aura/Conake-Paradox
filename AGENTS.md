@@ -255,6 +255,20 @@ Goal:
 
 Next after PDX-008HH: PDX-008M (MAXPHYADDR, >4 GiB allocator, PAT), then integrate PDX-009, then Codex PDX-010.
 
+#### PDX-008M — Memory + CPU platform modernization
+- **Owner:** Hark (assigned by the manager, 2026-12-05)
+- **Status:** QEMU PORTION IMPLEMENTED — awaiting manager review. Not merged. Not hardware-tested. Do not merge into dev until PDX-008HH passes its real-hardware re-test on the i5-2520M and the manager reviews it; after PDX-008M review, a separate PDX-008M hardware ISO is prepared for a bounded memory smoke test.
+- **Branch:** `agent/hark/pdx-008m-memory-modernization`
+- **Base:** `agent/hark/pdx-008hh-higher-half-kernel` @ `b01c852`
+
+Delivered: CPUID MAXPHYADDR/capabilities (no fixed 52-bit width), per-segment
+bitmap allocator managing RAM above 4 GiB with carved metadata, DMA/DMA32/
+Normal zones, contiguous aligned allocation, direct map limit
+min(2^MAXPHYADDR, 512 GiB) with 1 GiB/2 MiB/4 KiB pages that never bridge
+non-RAM, PAT + `vm::MemoryType` (WB/WT/UC/WC), cache-alias rule and kernel
+audit, `map_mmio` API, kernel-half P1/P2 reclamation, firmware-map torture
+tests, MEMINFO v3 zone totals. Design: docs/memory.md (PDX-008M section).
+
 #### PDX-009 — Storage + block-device foundation
 - **Status:** MAY DEVELOP IN PARALLEL ON A SEPARATE BRANCH; DO NOT INTEGRATE UNTIL PDX-008H REAL-HARDWARE CHECKPOINT PASSES
 - **Owner:** Codex (when assigned by project owner/manager)
@@ -913,6 +927,46 @@ Not done / out of scope: MAXPHYADDR, >4 GiB allocation, PAT (PDX-008M);
   1 GiB still the only early identity window; no storage work.
 Recommended next step: owner boots the PDX-008HH hardware ISO on the same
   i5-2520M laptop with docs/hardware-checkpoint.md; then manager review.
+```
+
+```text
+Milestone: PDX-008M — Memory + CPU platform modernization (QEMU portion)
+Branch: agent/hark/pdx-008m-memory-modernization
+  (from agent/hark/pdx-008hh-higher-half-kernel @ b01c852)
+Implemented (design: docs/memory.md "Memory + CPU platform modernization"):
+- arch/x86_64/cpu.rs: CpuCaps from CPUID (MAXPHYADDR, linear width, NX,
+  1 GiB pages, PAT, PGE, PSE, LA57 recorded only); impossible values
+  rejected. Entry mask, leaf checks, firmware clipping use MAXPHYADDR.
+- memory/frame.rs: per-segment bitmaps (1 bit/frame, segments split at
+  16 MiB and 4 GiB), metadata carved from usable RAM below 1 GiB and marked
+  frame-bitmap; Normal-first generic allocation; allocate_below,
+  allocate_from_zone, allocate_contiguous/free_contiguous (all or nothing);
+  check_consistency audit.
+- kspace: plan_direct_map (1 GiB > 2 MiB > 4 KiB, runs break at any non-RAM),
+  limit min(2^MAXPHYADDR, 512 GiB), RAM above it reported as unmanaged with
+  a WARNING line; MMIO slot 385 P3 created at the switch.
+- paging: IA32_PAT = 0x0007010600070406 (WB,WT,UC-,UC,WB,WC,UC-,UC);
+  memory types encoded for 4 KiB and large leaves; 1 GiB leaves; leaf
+  walker; unmap reclaims emptied kernel-half P1/P2 (never P3/lower half).
+- vm: CacheAlias rule; mmio.rs: map_mmio -> MmioMapping (supervisor, NX,
+  explicit non-WB type, unmaps on drop).
+- Tests: memory/modern.rs + memory/torture.rs at boot;
+  tools/test-memory-modern.py; utest attack 17 cases (VGA MMIO window);
+  PDX-004 drain exhausts all frames incl. above 4 GiB.
+- MEMINFO ABI v3 (appended fields), mem/sysinfo/meminfo zone lines.
+Verified (QEMU only): fmt, clippy debug/release/all-features, user
+  fmt/clippy, full suite debug + release SUITE fail=0 incl. test-memory-modern
+  (128 MiB, 5 GiB, 5 GiB phys-bits=36, 8 GiB +pdpe1gb); release also at
+  12 GiB and 16 GiB +pdpe1gb (14 x 1 GiB pages, highest frame 0x440000000).
+PDX-009 compatibility: temporary local merge (not pushed) builds clean,
+  clippy clean, test-storage.py PASS debug + release; conflicts only in
+  kernel/src/main.rs (keep storage::init() before checkpoint 7), README.md,
+  docs/syscalls.md; abi MemInfo/StorageInfo auto-merge. No ATA changes.
+Real hardware: NOT tested.
+Not done / out of scope: >512 GiB direct map, MTRRs, SMP shootdown, NUMA,
+  drivers (PCI/AHCI/NVMe/framebuffer), storage integration.
+Recommended next step: manager review; PDX-008HH hardware re-test on the
+  i5-2520M; then a PDX-008M hardware ISO for a bounded memory smoke test.
 ```
 
 ### Coordination rules
