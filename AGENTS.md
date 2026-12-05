@@ -185,7 +185,7 @@ Acceptance evidence:
 
 #### PDX-008 — Paradox Userspace Foundation + Shell
 - **Owner:** Hark (assigned by the project owner/manager, 2026-12-04)
-- **Status:** DONE — implemented and tested in QEMU (debug + release); awaiting manager review. Code commit `84a3ae8`; see handoff.
+- **Status:** APPROVED — userspace architecture, isolation/resource-lifecycle paths, and QEMU verification reviewed. Code commit `84a3ae8`; ready for integration.
 - **Branch:** `agent/hark/pdx-008-userspace-foundation`
 - **Base:** `dev/paradox-kernel-current` @ `f67f4e62a9b3c633be3846f2fea350f4dd072cec` (PDX-007 integrated)
 
@@ -211,6 +211,31 @@ Acceptance gate (debug and release, QEMU):
 - a crashing process does not kill the kernel
 - scheduler stays preemptive and idle stays interrupt-driven
 - PDX-002 through PDX-007 tests still pass
+
+#### PDX-008H — Address-space hardening + real-hardware checkpoint
+- **Owner:** unassigned
+- **Status:** READY AFTER PDX-008 INTEGRATION
+- **Base:** latest approved `dev/paradox-kernel-current` after PDX-008 integration
+
+Goal:
+- replace the temporary low 0..1 GiB bootstrap identity dependency with the planned higher-half/direct-map architecture
+- preserve only narrowly justified low mappings during transition
+- reclaim boot-only page tables/stacks/info when safe
+- validate the resulting kernel on QEMU first, then perform a bounded real-hardware smoke test on one sacrificial supported x86_64 machine
+- record every hardware assumption/failure without broadening into a driver-development milestone
+
+Acceptance gate:
+- full PDX-002 through PDX-008 regression suite passes after address-space migration
+- userspace still cannot access physical/kernel aliases
+- kernel, heap, stacks, page tables and physical window work without the old broad identity dependency
+- boot-only resources are either reclaimed or explicitly documented as still required
+- QEMU debug/release pass
+- real-hardware smoke reaches kernel entry, interrupts, memory, scheduler, init and shell OR records the first verified hardware blocker with diagnostics
+- no PDX-009 storage/filesystem work is added
+
+#### PDX-009 — Storage + block-device foundation
+- **Status:** BLOCKED ON PDX-008H
+- **Goal:** begin the storage stack only after the address-space hardening and hardware checkpoint are complete.
 
 ### Critic review backlog — Grok review notes
 
