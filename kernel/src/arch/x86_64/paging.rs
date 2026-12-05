@@ -1,0 +1,299 @@
+//! x86_64 4-level page-table mechanics for the active address space.
+//!
+//! Only this file knows the entry format. Page-table frames are reached through
+//! the kernel's physical-memory window (`memory::phys_to_virt`), which today is
+//! the bootstrap identity map and later becomes a higher-half direct map.
+
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::memory::frame::PhysFrame;
+use crate::memory::vm::{MapError, MapMode, PageFlags, PageSize, Translation, UnmapError};
+
+const PRESENT: u64 = 1 << 0;
+const WRITABLE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
+const WRITE_THROUGH: u64 = 1 << 3;
+const NO_CACHE: u64 = 1 << 4;
+const HUGE: u64 = 1 << 7;
+const GLOBAL: u64 = 1 << 8;
+const NO_EXECUTE: u64 = 1 << 63;
+const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+const ENTRIES: usize = 512;
+
+const EFER_MSR: u32 = 0xc000_0080;
+const EFER_NXE: u64 = 1 << 11;
+const CR0_WP: u64 = 1 << 16;
+
+static NX_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug)]
+pub struct PagingFeatures {
+    pub no_execute: bool,
+    pub write_protect: bool,
+}
+
+/// Enable EFER.NXE (when the CPU supports NX) and CR0.WP so that read-only
+/// mappings also bind ring 0. Called once before any mapping is created.
+///
+/// # Safety
+/// Bootstrap CPU, during early init. The bootstrap map sets no NX bits and
+/// maps everything writable, so enabling both is behavior-preserving.
+pub unsafe fn init() -> PagingFeatures {
+    let (_, _, _, edx) = super::cpuid(0x8000_0001);
+    let no_execute = edx & (1 << 20) != 0;
+    unsafe {
+        if no_execute {
+            let efer = rdmsr(EFER_MSR);
+            wrmsr(EFER_MSR, efer | EFER_NXE);
+            NX_ENABLED.store(true, Ordering::Relaxed);
+        }
+        let cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        asm!("mov cr0, {}", in(reg) cr0 | CR0_WP, options(nostack, preserves_flags));
+    }
+    PagingFeatures {
+        no_execute,
+        write_protect: true,
+    }
+}
+
+unsafe fn rdmsr(msr: u32) -> u64 {
+    let (low, high): (u32, u32);
+    unsafe {
+        asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags))
+    };
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+unsafe fn wrmsr(msr: u32, value: u64) {
+    unsafe {
+        asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags))
+    };
+}
+
+/// Canonical 48-bit address: bits 63..47 all equal.
+pub fn is_canonical(virt: u64) -> bool {
+    let upper = virt >> 47;
+    upper == 0 || upper == 0x1ffff
+}
+
+fn active_root() -> u64 {
+    let cr3: u64;
+    // SAFETY: reading CR3 has no side effects.
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    cr3 & ADDRESS_MASK
+}
+
+/// Physical address of the active top-level table (for diagnostics).
+pub fn active_root_phys() -> u64 {
+    active_root()
+}
+
+fn invalidate(virt: u64) {
+    // SAFETY: INVLPG only drops cached translations for `virt`.
+    unsafe { asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags)) };
+}
+
+/// Pointer to the page table at physical `phys`, via the physical window.
+fn table(phys: u64) -> *mut u64 {
+    match crate::memory::phys_to_virt(phys, 4096) {
+        Some(pointer) => pointer.cast(),
+        // Every table we follow was created inside the window or by boot.s.
+        None => panic!("page table {phys:#x} outside the physical window"),
+    }
+}
+
+fn indices(virt: u64) -> [usize; 4] {
+    [
+        ((virt >> 39) & 0x1ff) as usize,
+        ((virt >> 30) & 0x1ff) as usize,
+        ((virt >> 21) & 0x1ff) as usize,
+        ((virt >> 12) & 0x1ff) as usize,
+    ]
+}
+
+fn decode(flags_and: u64, nx_any: bool) -> PageFlags {
+    let mut flags = PageFlags::READ_ONLY;
+    if flags_and & WRITABLE != 0 {
+        flags = flags | PageFlags::WRITABLE;
+    }
+    if flags_and & USER != 0 {
+        flags = flags | PageFlags::USER;
+    }
+    if !nx_any {
+        flags = flags | PageFlags::EXECUTABLE;
+    }
+    flags
+}
+
+/// Walk the tables. Effective W and U are the AND across levels; NX is the OR.
+pub fn translate(virt: u64) -> Translation {
+    let mut table_phys = active_root();
+    let mut and_bits = WRITABLE | USER;
+    let mut nx_any = false;
+    let nx = NX_ENABLED.load(Ordering::Relaxed);
+    for (level, index) in indices(virt).into_iter().enumerate() {
+        // SAFETY: `table` returns a valid 512-entry table; index < 512.
+        let entry = unsafe { table(table_phys).add(index).read_volatile() };
+        if entry & PRESENT == 0 {
+            return Translation::NotMapped;
+        }
+        and_bits &= entry;
+        nx_any |= nx && entry & NO_EXECUTE != 0;
+        let size = match level {
+            1 if entry & HUGE != 0 => Some(PageSize::Size1G),
+            2 if entry & HUGE != 0 => Some(PageSize::Size2M),
+            3 => Some(PageSize::Size4K),
+            _ => None,
+        };
+        if let Some(size) = size {
+            let offset = virt & (size.bytes() - 1);
+            let base = entry & ADDRESS_MASK & !(size.bytes() - 1);
+            return Translation::Mapped {
+                phys: base + offset,
+                size,
+                flags: decode(and_bits, nx_any),
+            };
+        }
+        table_phys = entry & ADDRESS_MASK;
+    }
+    Translation::NotMapped
+}
+
+fn leaf_bits(flags: PageFlags) -> Result<u64, MapError> {
+    let mut bits = PRESENT;
+    if flags.contains(PageFlags::WRITABLE) {
+        bits |= WRITABLE;
+    }
+    if flags.contains(PageFlags::USER) {
+        bits |= USER;
+    }
+    if flags.contains(PageFlags::NO_CACHE) {
+        bits |= NO_CACHE | WRITE_THROUGH;
+    }
+    if flags.contains(PageFlags::GLOBAL) {
+        bits |= GLOBAL;
+    }
+    if !flags.contains(PageFlags::EXECUTABLE) {
+        if !NX_ENABLED.load(Ordering::Relaxed) {
+            return Err(MapError::NoExecuteUnsupported);
+        }
+        bits |= NO_EXECUTE;
+    }
+    Ok(bits)
+}
+
+/// Return the next-level table for `entry_pointer`, creating it if absent.
+/// Intermediate entries are PRESENT|WRITABLE, plus USER only when a user leaf
+/// needs it; NX is never set on intermediates, so the leaf decides.
+unsafe fn next_table(entry_pointer: *mut u64, user: bool) -> Result<u64, MapError> {
+    let entry = unsafe { entry_pointer.read_volatile() };
+    if entry & PRESENT != 0 {
+        if entry & HUGE != 0 {
+            return Err(MapError::HugePageConflict);
+        }
+        if user && entry & USER == 0 {
+            unsafe { entry_pointer.write_volatile(entry | USER) };
+        }
+        return Ok(entry & ADDRESS_MASK);
+    }
+    let frame = crate::memory::allocate_page_table_frame().ok_or(MapError::OutOfFrames)?;
+    let new_table = table(frame.start());
+    for index in 0..ENTRIES {
+        // SAFETY: freshly allocated frame inside the physical window.
+        unsafe { new_table.add(index).write_volatile(0) };
+    }
+    let mut bits = PRESENT | WRITABLE;
+    if user {
+        bits |= USER;
+    }
+    unsafe { entry_pointer.write_volatile(frame.start() | bits) };
+    Ok(frame.start())
+}
+
+/// # Safety
+/// Caller holds the page-table lock and has rejected protected ranges.
+pub unsafe fn map_4k(
+    virt: u64,
+    frame: PhysFrame,
+    flags: PageFlags,
+    mode: MapMode,
+) -> Result<(), MapError> {
+    let bits = leaf_bits(flags)?;
+    let user = flags.contains(PageFlags::USER);
+    let [i4, i3, i2, i1] = indices(virt);
+
+    // Check for a conflicting leaf before allocating any intermediate table.
+    match translate(virt) {
+        Translation::Mapped { size, .. } if size != PageSize::Size4K => {
+            return Err(MapError::HugePageConflict)
+        }
+        Translation::Mapped { .. } if mode == MapMode::FailIfMapped => {
+            return Err(MapError::AlreadyMapped)
+        }
+        _ => {}
+    }
+
+    unsafe {
+        let p3 = next_table(table(active_root()).add(i4), user)?;
+        let p2 = next_table(table(p3).add(i3), user)?;
+        let p1 = next_table(table(p2).add(i2), user)?;
+        let leaf = table(p1).add(i1);
+        let previous = leaf.read_volatile();
+        leaf.write_volatile(frame.start() | bits);
+        if previous & PRESENT != 0 {
+            // Replacing a live translation: the old one may be cached.
+            invalidate(virt);
+        }
+    }
+    // A not-present entry is never cached in the TLB, but invalidating keeps
+    // paging-structure caches coherent for the newly created path as well.
+    invalidate(virt);
+    Ok(())
+}
+
+/// # Safety
+/// Caller holds the page-table lock and has rejected protected ranges.
+pub unsafe fn unmap_4k(virt: u64) -> Result<PhysFrame, UnmapError> {
+    let [i4, i3, i2, i1] = indices(virt);
+    let mut table_phys = active_root();
+    for (level, index) in [i4, i3, i2].into_iter().enumerate() {
+        let entry = unsafe { table(table_phys).add(index).read_volatile() };
+        if entry & PRESENT == 0 {
+            return Err(UnmapError::NotMapped);
+        }
+        if level > 0 && entry & HUGE != 0 {
+            return Err(UnmapError::HugePageConflict);
+        }
+        table_phys = entry & ADDRESS_MASK;
+    }
+    let leaf = unsafe { table(table_phys).add(i1) };
+    let entry = unsafe { leaf.read_volatile() };
+    if entry & PRESENT == 0 {
+        return Err(UnmapError::NotMapped);
+    }
+    unsafe { leaf.write_volatile(0) };
+    invalidate(virt);
+    // Intermediate tables are kept; reclaiming empty ones is future work.
+    PhysFrame::from_start(entry & ADDRESS_MASK).ok_or(UnmapError::NotMapped)
+}
+
+/// Raw leaf entry bits for diagnostics/tests (None if no 4 KiB leaf).
+pub fn leaf_entry(virt: u64) -> Option<u64> {
+    let [i4, i3, i2, i1] = indices(virt);
+    let mut table_phys = active_root();
+    for (level, index) in [i4, i3, i2].into_iter().enumerate() {
+        let entry = unsafe { table(table_phys).add(index).read_volatile() };
+        if entry & PRESENT == 0 || (level > 0 && entry & HUGE != 0) {
+            return None;
+        }
+        table_phys = entry & ADDRESS_MASK;
+    }
+    let entry = unsafe { table(table_phys).add(i1).read_volatile() };
+    (entry & PRESENT != 0).then_some(entry)
+}
+
+pub const ENTRY_WRITABLE: u64 = WRITABLE;
+pub const ENTRY_USER: u64 = USER;
+pub const ENTRY_NO_EXECUTE: u64 = NO_EXECUTE;

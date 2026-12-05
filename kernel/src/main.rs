@@ -2,8 +2,11 @@
 #![no_main]
 
 mod arch;
+mod boot;
 mod keyboard;
+mod memory;
 mod serial;
+mod sync;
 mod vga;
 
 use core::fmt::Write;
@@ -34,9 +37,46 @@ pub extern "C" fn _start() -> ! {
     // SAFETY: the trampoline enters once with interrupts disabled on the
     // bootstrap CPU. COM1 is ready.
     unsafe { arch::x86_64::init_interrupts() };
+
+    // Memory management runs after the IDT is live so any fault is diagnosed,
+    // and before interrupts are enabled.
+    match memory::init(magic, info) {
+        Ok(summary) => {
+            memory::run_selftest();
+            let mut line = [0u8; 40];
+            let text = format_usable(&mut line, summary.usable);
+            vga::write_line(8, text, vga::Color::DarkGray);
+        }
+        Err(error) => panic!("memory init failed: {error:?}"),
+    }
+
+    #[cfg(feature = "test-unmapped-access")]
+    memory::selftest::touch_unmapped_scratch();
+
     serial::write_str("[paradox] idle: interrupts enabled\n");
     // SAFETY: the IDT and interrupt devices are now initialized.
     unsafe { arch::x86_64::idle() }
+}
+
+/// "Memory: N MiB usable" without a heap.
+fn format_usable(buffer: &mut [u8; 40], usable: u64) -> &str {
+    struct Cursor<'a> {
+        buffer: &'a mut [u8],
+        len: usize,
+    }
+    impl Write for Cursor<'_> {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            let end = self.len + text.len();
+            let slot = self.buffer.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+            slot.copy_from_slice(text.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+    let mut cursor = Cursor { buffer, len: 0 };
+    let _ = write!(cursor, "Memory: {} MiB usable.", usable >> 20);
+    let len = cursor.len;
+    core::str::from_utf8(&buffer[..len]).unwrap_or("Memory: online.")
 }
 
 #[panic_handler]

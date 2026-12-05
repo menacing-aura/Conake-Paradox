@@ -6,6 +6,8 @@ publish = false
 
 [features]
 test-fatal-exception = []
+# PDX-004: read an unmapped page after the memory self-test (expects #PF).
+test-unmapped-access = []
 
 [[bin]]
 name = "paradox-kernel"
