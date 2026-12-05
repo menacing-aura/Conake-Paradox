@@ -27,7 +27,7 @@ The long-term target is an independent Paradox kernel, Paradox userspace, Parado
 
 ## Current state
 
-Current bootstrap milestone: **v0.0.1**
+Current kernel version: **v0.0.1**. PDX-003 has passed QEMU verification and awaits project review.
 
 The repository currently contains:
 
@@ -36,7 +36,8 @@ The repository currently contains:
 - `#![no_std]` and `#![no_main]`.
 - Kernel entry point: `_start()`.
 - Kernel panic handler.
-- Basic VGA text output.
+- BIOS GRUB/Multiboot2 boot image, COM1 logging, and VGA text output.
+- Kernel GDT/TSS, IDT, legacy PIC/PIT, and PS/2 keyboard IRQs.
 - A custom linker script.
 - Rust bare-metal target configuration for `x86_64-unknown-none`.
 
@@ -59,7 +60,7 @@ Agents should not silently take an item already assigned to another agent.
 
 #### PDX-002 — Bootable QEMU image + debug path
 **Owner:** Hark  
-**Status:** DONE (tested in QEMU), AWAITING MANAGER REVIEW — see handoff below  
+**Status:** APPROVED — PDX-002 acceptance gate met in QEMU; proceed to PDX-003  
 **Branch:** `agent/hark/pdx-002-boot`
 
 Goal:
@@ -81,9 +82,10 @@ Acceptance gate:
 Do not add keyboard, memory management, heap, userspace, GUI, Linux, or unrelated subsystems in PDX-002.
 
 #### PDX-003 — Exceptions, interrupts, timer, and keyboard input
-**Owner:** Codex  
-**Status:** BLOCKED ON PDX-002 REVIEW (base on `agent/hark/pdx-002-boot` once approved)  
-**Planned branch:** `agent/codex/pdx-003-interrupts-keyboard`
+- **Owner:** Codex
+- **Status:** QEMU VERIFIED — pending project review
+- **Branch:** `agent/codex/pdx-003-interrupts-keyboard`
+- **Base:** `agent/hark/pdx-002-boot` @ `621f75e94c0c99000bc545d991c9925d53eae1ae`
 
 Goal:
 - establish an IDT/exception path
@@ -100,9 +102,9 @@ Acceptance gate:
 - QEMU test procedure is documented
 
 #### PDX-004 — Physical + virtual memory managers
-**Owner:** Hark  
-**Status:** BLOCKED ON PDX-003  
-**Planned branch:** `agent/hark/pdx-004-memory`
+- **Owner:** Hark
+- **Status:** BLOCKED ON PDX-003 REVIEW — Hark will start from the approved PDX-003 head
+- **Planned branch:** `agent/hark/pdx-004-memory`
 
 Goal:
 - consume the boot-provided memory map correctly
@@ -133,6 +135,48 @@ Acceptance gate:
 - deallocation/reuse behavior is demonstrated
 - out-of-memory behavior fails safely
 - no `std` dependency is introduced
+
+### Critic review backlog — Grok review notes
+
+These items come from the designated adversarial review of the Paradox architecture. Treat them as constraints and future fix requirements, not as proof of bugs unless verified against code/tests.
+
+#### Must influence PDX-003
+- Do not treat QEMU success as proof of hardware correctness.
+- Exception handling must fail cleanly and produce useful diagnostics instead of triple-faulting.
+- Keep interrupt-controller design replaceable; do not hard-wire later architecture around one QEMU-friendly assumption.
+- Test debug and release behavior.
+- Preserve COM1 as an early diagnostic path.
+- Begin documenting assumptions that may differ on real hardware.
+
+#### Must influence PDX-004
+- Introduce a clean internal boot/memory-map abstraction so the rest of the kernel does not become permanently Multiboot2-shaped.
+- Define the migration plan away from the temporary 0..1 GiB identity map.
+- Decide deliberately how 4 KiB and large pages will be used; do not default blindly to one size.
+- Ensure reserved/kernel/boot regions cannot enter the free-frame allocator.
+- Treat memory-management invariants as part of the security model, not just allocator mechanics.
+- Plan real-hardware testing once exceptions and basic frame allocation are reliable.
+
+#### Must influence PDX-006 / PDX-007
+- Write down the intended process model before the scheduler/process implementation hardens.
+- Define syscall philosophy and ABI goals early enough to avoid accidental permanent interfaces.
+- Treat user/kernel isolation and privilege boundaries as design constraints from the start.
+- Avoid deferring security decisions until after userspace is already entrenched.
+
+#### Long-term constraints
+- GRUB + Multiboot2 are temporary boot mechanisms, not the permanent Paradox internal ABI.
+- Do not design `.pdx`, Paradox Hub, or high-level app security as finalized contracts before a real userspace executable/process model exists.
+- Break the post-PDX-008 roadmap into bounded milestones rather than treating storage, USB, PCI, networking, audio, graphics, compositor, shell, and apps as one generic phase.
+- Paradox Mode remains a product-layer goal and must not distort kernel architecture prematurely.
+- Maintain ruthless distinction between compiled, QEMU-tested, real-hardware-tested, and production-ready.
+- Large AI-generated kernel changes require adversarial review; code is assumed unproven until tested.
+
+#### Real-hardware checkpoint
+Do not wait until the desktop exists. After PDX-003 and a basic verified PDX-004 frame allocator are stable, schedule an explicit hardware-validation milestone on a sacrificial supported machine before deeper hardware assumptions spread.
+
+#### Current critic verdict
+**SHAKY BUT FIXABLE**
+
+Reason retained for context: the existing boot milestone is real, but the distance between the current kernel and the long-term desktop vision is enormous. The project remains credible only if the "one real layer before the next five" rule continues to govern implementation.
 
 ### Handoffs
 
@@ -189,6 +233,90 @@ Recommended next step:
   exception/key-event output and tools/test-boot.sh as the test pattern.
 ```
 
+```text
+Milestone: PDX-003 — Exceptions, interrupts, timer, and keyboard input
+Branch: agent/codex/pdx-003-interrupts-keyboard
+Head commit: a3be2b003a927de3c4622ec719172a0a3b544242 (verified implementation)
+  The following commit records this handoff. Use git rev-parse HEAD on the branch
+  for the tip including the handoff.
+Implemented:
+  - Kernel GDT/TSS, IDT, recoverable INT3, and fatal COM1 diagnostics. Fatal
+    diagnostics include the vector, RIP, the error code when supplied by the CPU,
+    and CR2 for page faults. Fatal paths halt with interrupts disabled.
+  - Timer on IRQ0, keyboard on IRQ1, Set 1 decoding of letters and main-row digits,
+    and normal idle with interrupts enabled and HLT.
+  - Headless QMP tests for IRQ delivery, press/release input, idle, and a fatal
+    #GP. The PDX-002 smoke test still checks Multiboot2, COM1, and the VGA banner
+    and entry line. It now expects idle and stops QEMU directly after the VGA dump.
+Architecture decisions:
+  - The Multiboot2 transition GDT is replaced after Rust entry. The kernel TSS
+    reserves an RSP0 stack and a separate IST1 stack for double faults.
+  - Stable assembly stubs normalize the CPU frame, save caller-saved registers,
+    and align the stack for the SysV Rust handler. Returning handlers use IRETQ.
+    The x86_64-unknown-none target uses no red zone or FP/SIMD in default codegen.
+  - The 8259 driver owns remapping, masks, EOIs, and spurious IRQ handling.
+    The PIT runs at about 100 Hz and reports once on tick 10. The i8042 setup,
+    raw scancode read, and Set 1 decode are independent of Multiboot2.
+Build commands:
+  cargo fmt --check
+  cargo build
+  cargo build --release
+  cargo clippy
+  cargo clippy --all-features -- -D warnings
+Test commands:
+  for profile in debug release; do
+      tools/build-image.sh "$profile"
+      tools/test-boot.sh
+      tools/test-interrupts.py
+      tools/build-image.sh "$profile" --fatal
+      tools/test-interrupts.py --fatal
+  done
+Observed results (2026-12-05):
+  - Rust 1.100.1 stable on x86_64 Ubuntu. QEMU 8.2.2 (TCG, pc), SeaBIOS 1.16.3,
+    GRUB 2.12-1ubuntu7.3, xorriso 1.5.6.
+  - Formatting, builds, and Clippy passed without warnings. All three QEMU tests
+    passed in debug and release. QMP observed HLT=1 with IF=1 in normal idle
+    and HLT=1 with IF=0 after #GP. No unexpected guest reset or shutdown occurred.
+  - Supplementary debug QEMU/GDB checks paused at INT3 after IDT load. Setting
+    RSP to 0x40002000 verified #DF delivery on IST1. Executing DIV with divisor
+    zero, UD2, and a load from 0x40002000 verified #DE, #UD, and #PF. All four
+    reported their fatal diagnostics and halted with IF=0.
+Observed serial output (debug normal run):
+  [paradox] _start() reached: Paradox Kernel v0.0.1 (x86_64 long mode)
+  [paradox] multiboot2 magic=0x36d76289 info=0x001edbd0
+  [paradox] VGA text output written
+  [paradox] IDT loaded
+  [paradox] breakpoint handler entered
+  [paradox] breakpoint test: PASS
+  [paradox] interrupts initialized
+  [paradox] idle: interrupts enabled
+  [paradox] timer alive
+  [paradox] key: A
+  [paradox] key: B
+Observed serial output (debug fatal run):
+  [paradox] fatal exception: general protection fault vector=13 error=0xfff8 rip=0x103cbc
+  [paradox] fatal exception: halted
+  Release emitted the same fault and halt lines with RIP 0x1017d2.
+Known limitations:
+  - Early bootstrap still uses the first 1 GiB identity map and static
+    bootstrap stacks. IDT setup and device paths are for one CPU.
+  - Keyboard events cover unmodified letters and digits. Modifier state,
+    layouts, USB input, and APIC support are future work.
+Assumptions that may differ on real hardware:
+  - Boot validation covers BIOS QEMU pc only. The reference machine exposes
+    legacy PIC/PIT, i8042, VGA text memory, and a COM1-compatible UART.
+  - SeaBIOS leaves the keyboard scanning in Set 2. The kernel enables i8042
+    translation to Set 1. Other firmware may require device discovery, keyboard
+    reset/negotiation, or different interrupt routing.
+Files changed:
+  kernel/Cargo.toml, kernel/src/main.rs, kernel/src/keyboard.rs,
+  kernel/src/arch/x86_64/{mod.rs,gdt.rs,interrupts.rs,interrupts.s,pic.rs,pit.rs,ps2.rs},
+  tools/{build-image.sh,test-boot.sh,test-interrupts.py}, README.md, AGENTS.md
+Recommended next step:
+  Review the PDX-003 branch and QEMU evidence. After project approval, Hark
+  can branch PDX-004 from the approved tip and define the boot/memory-map interface.
+```
+
 ### Coordination rules
 
 1. Work from the latest verified predecessor milestone.
@@ -235,15 +363,23 @@ The project manager will review the actual branch before marking the next task R
 │       │   ├── mod.rs
 │       │   └── x86_64/
 │       │       ├── boot.s   # Multiboot2 header + 32->64-bit trampoline
+│       │       ├── gdt.rs
+│       │       ├── interrupts.rs
+│       │       ├── interrupts.s
 │       │       ├── mod.rs
-│       │       └── port.rs
+│       │       ├── pic.rs
+│       │       ├── pit.rs
+│       │       ├── port.rs
+│       │       └── ps2.rs
+│       ├── keyboard.rs
 │       ├── main.rs
 │       ├── serial.rs
 │       └── vga.rs
 ├── tools/
 │   ├── build-image.sh
 │   ├── run-qemu.sh
-│   └── test-boot.sh
+│   ├── test-boot.sh
+│   └── test-interrupts.py
 ├── .gitignore
 ├── AGENTS.md
 ├── Cargo.lock
@@ -330,7 +466,7 @@ Do not jump directly to a fake desktop UI and describe it as an operating system
 
 ## Near-term milestone
 
-The next concrete milestone after the current bootstrap is:
+The PDX-003 reference boot flow is:
 
 ```text
 QEMU starts
@@ -341,9 +477,9 @@ kernel entry point executes
    ↓
 debug output is visible
    ↓
-screen confirms successful kernel entry
+IDT loads and breakpoint returns
    ↓
-system halts safely
+timer and keyboard IRQs wake the CPU from HLT
 ```
 
 A milestone counts as complete only when there is a reproducible build/run command and the result has been tested.
@@ -358,6 +494,7 @@ Kernel build, bootable image, and QEMU test (details in README.md):
 cargo build
 tools/build-image.sh
 tools/test-boot.sh
+tools/test-interrupts.py
 ```
 
 If the build process changes, update both `README.md` and this file when appropriate.

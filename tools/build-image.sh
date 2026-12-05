@@ -2,7 +2,8 @@
 # Build the Paradox kernel and wrap it in a BIOS-bootable ISO (GRUB as the
 # temporary Multiboot2 loader). Output: target/paradox.iso
 #
-# Usage: tools/build-image.sh [debug|release]   (default: debug)
+# Usage: tools/build-image.sh [debug|release] [--fatal]   (default: debug)
+# --fatal builds target/paradox-fatal.iso with the intentional fault enabled.
 #
 # Needs: cargo (toolchain from rust-toolchain.toml), grub-mkrescue,
 # grub-file, xorriso, and GRUB's i386-pc modules. On x86 hosts the modules
@@ -13,17 +14,29 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 PROFILE="${1:-debug}"
 GRUB_PC_DIR="${GRUB_PC_DIR:-/usr/lib/grub/i386-pc}"
+ISO="target/paradox.iso"
+CARGO_ARGS=()
+
+case "$PROFILE" in
+    debug) ;;
+    release) CARGO_ARGS+=(--release) ;;
+    *) echo "usage: tools/build-image.sh [debug|release] [--fatal]" >&2; exit 2 ;;
+esac
+
+if [[ "${2:-}" == "--fatal" && $# -eq 2 ]]; then
+    ISO="target/paradox-fatal.iso"
+    CARGO_ARGS+=(--features test-fatal-exception)
+elif [[ $# -gt 1 ]]; then
+    echo "usage: tools/build-image.sh [debug|release] [--fatal]" >&2
+    exit 2
+fi
 
 if [[ ! -f "$GRUB_PC_DIR/modinfo.sh" ]]; then
     echo "error: GRUB i386-pc modules not found in $GRUB_PC_DIR (set GRUB_PC_DIR)" >&2
     exit 1
 fi
 
-if [[ "$PROFILE" == "release" ]]; then
-    cargo build --release
-else
-    cargo build
-fi
+cargo build "${CARGO_ARGS[@]}"
 
 KERNEL="target/x86_64-unknown-none/$PROFILE/paradox-kernel"
 grub-file --is-x86-multiboot2 "$KERNEL" || { echo "error: $KERNEL is not a valid Multiboot2 image" >&2; exit 1; }
@@ -34,7 +47,7 @@ mkdir -p "$ISO_ROOT/boot/grub"
 cp "$KERNEL" "$ISO_ROOT/boot/paradox-kernel"
 cp boot/grub/grub.cfg "$ISO_ROOT/boot/grub/grub.cfg"
 
-grub-mkrescue -d "$GRUB_PC_DIR" -o target/paradox.iso "$ISO_ROOT" 2>target/grub-mkrescue.log \
+grub-mkrescue -d "$GRUB_PC_DIR" -o "$ISO" "$ISO_ROOT" 2>target/grub-mkrescue.log \
     || { cat target/grub-mkrescue.log >&2; exit 1; }
 
-echo "built target/paradox.iso ($PROFILE kernel)"
+echo "built $ISO ($PROFILE kernel)"
