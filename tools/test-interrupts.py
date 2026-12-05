@@ -134,7 +134,7 @@ def test_interrupts(monitor, serial, fatal):
         raise RuntimeError("normal interrupt test encountered a fatal kernel error")
 
 
-def run_qemu(iso, fatal):
+def run_qemu(iso, fatal, *, check_guest=test_interrupts):
     with tempfile.TemporaryDirectory(prefix="paradox-qemu-") as directory:
         serial = Path(directory) / "serial.log"
         address = Path(directory) / "qmp.sock"
@@ -154,7 +154,7 @@ def run_qemu(iso, fatal):
                         raise RuntimeError("invalid QMP greeting")
                     command(monitor, "qmp_capabilities")
                     command(monitor, "cont")
-                    test_interrupts(monitor, serial, fatal)
+                    check_guest(monitor, serial, fatal)
                     check_running(monitor)
                     if len(re.findall(START, serial_log(serial), re.MULTILINE)) != 1:
                         raise RuntimeError("kernel entry must be observed exactly once")

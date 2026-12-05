@@ -4,7 +4,7 @@ Conake Paradox OS is a private, experimental operating system built from scratch
 
 It is **not a Linux distribution**. The project starts with an independent x86_64 kernel and will grow into its own userspace, graphics stack, package format, app platform, and Paradox Shell.
 
-## Current milestone — PDX-004
+## Current milestone — PDX-005
 
 - [x] Freestanding Rust kernel source
 - [x] VGA text output primitive
@@ -15,7 +15,7 @@ It is **not a Linux distribution**. The project starts with an independent x86_6
 - [x] Kernel GDT/TSS, IDT, and recoverable breakpoint, tested in QEMU
 - [x] Legacy PIC, PIT timer, and PS/2 keyboard interrupts, tested in QEMU
 - [x] Boot memory map, physical frame allocator, 4 KiB virtual map/unmap, tested in QEMU (see docs/memory.md)
-- [ ] Kernel heap
+- [x] Kernel heap and Rust `alloc` support, tested in QEMU (see [heap design](docs/heap.md))
 - [ ] Userspace + syscalls
 - [ ] Graphical compositor
 - [ ] Paradox Hub app store
@@ -51,10 +51,10 @@ tools/run-qemu.sh                # VGA window + COM1 on this terminal
 tools/run-qemu.sh --headless      # COM1 output in the terminal
 ```
 
-## Verify PDX-002, PDX-003 and PDX-004
+## Verify PDX-002 through PDX-005
 
-Run the boot smoke test, the interrupt and keyboard test, and the fatal
-exception test against both profiles.
+Run the boot, interrupt, memory, heap, and separate failure-path checks against
+both profiles.
 
 ```bash
 cargo fmt --check
@@ -69,12 +69,20 @@ for profile in debug release; do
     tools/test-boot.sh
     tools/test-interrupts.py
     tools/test-memory.py                 # PDX-004, at 128 MiB, 2 GiB and 5 GiB
+    tools/test-heap.py
     tools/build-image.sh "$profile" --fatal
     tools/test-interrupts.py --fatal
     tools/build-image.sh "$profile" --memory-fault
     tools/test-memory.py --unmapped-fault
+    tools/build-image.sh "$profile" --heap-oom
+    tools/test-heap.py --oom
 done
 ```
+
+The heap test checks the backing mappings, `Box`, `Vec`, `String`, freed
+block reuse, data integrity under allocation stress, and recovery from a
+fallible OOM. The separate OOM image requests an infallible allocation larger
+than the heap and checks that the kernel reports the error and halts.
 
 The PDX-004 memory test checks the boot memory-map summary and every line of
 the memory self-test (allocator, reserved-region audit, map/unmap, TLB
@@ -104,6 +112,8 @@ Observed COM1 output for the normal test (the Multiboot2 info address varies)
 [paradox] memory: ...                     (memory map and summary, see docs/memory.md)
 [paradox] memory test: ...                (one line per check group)
 [paradox] memory test: PASS
+[paradox] heap: ready 0xffffd00000000000-0xffffd00000100000 (256 pages, RW, NX, supervisor)
+[paradox] heap test: PASS
 [paradox] idle: interrupts enabled
 [paradox] timer alive
 [paradox] key: A

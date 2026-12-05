@@ -1,8 +1,11 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod arch;
 mod boot;
+mod heap;
 mod keyboard;
 mod memory;
 mod serial;
@@ -52,6 +55,14 @@ pub extern "C" fn _start() -> ! {
 
     #[cfg(feature = "test-unmapped-access")]
     memory::selftest::touch_unmapped_scratch();
+
+    // SAFETY: PDX-004 initialized the frame allocator and paging. This is the
+    // only caller, on the bootstrap CPU before interrupts or heap users exist.
+    unsafe { heap::init() }.unwrap_or_else(|error| panic!("heap init failed: {error:?}"));
+    heap::selftest::run();
+
+    #[cfg(feature = "test-heap-oom")]
+    heap::selftest::trigger_oom();
 
     serial::write_str("[paradox] idle: interrupts enabled\n");
     // SAFETY: the IDT and interrupt devices are now initialized.
