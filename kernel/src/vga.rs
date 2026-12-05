@@ -5,6 +5,7 @@ const HEIGHT: usize = 25;
 const VGA_BUFFER: *mut u16 = 0xb8000 as *mut u16;
 
 #[allow(dead_code)]
+#[derive(Clone, Copy)]
 #[repr(u8)]
 pub enum Color {
     Black = 0,

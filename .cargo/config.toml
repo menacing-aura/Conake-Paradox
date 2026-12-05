@@ -3,5 +3,7 @@ target = "x86_64-unknown-none"
 
 [target.x86_64-unknown-none]
 rustflags = [
+  # Non-PIE executable linked at 1 MiB so a Multiboot2 loader can place it.
+  "-C", "relocation-model=static",
   "-C", "link-arg=-Tkernel/linker.ld",
 ]
