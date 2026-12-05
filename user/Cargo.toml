@@ -1,0 +1,24 @@
+# Paradox userspace: libparadox (the initial runtime) and the programs in the
+# embedded registry. A separate workspace, built by kernel/build.rs for
+# x86_64-unknown-none with user/link.ld, then packed as PXI1 images.
+[package]
+name = "libparadox"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+paradox-abi = { path = "../abi" }
+
+[profile.dev]
+panic = "abort"
+# Keep debug images small enough to embed; assertions and overflow checks stay on.
+opt-level = 1
+
+[profile.release]
+panic = "abort"

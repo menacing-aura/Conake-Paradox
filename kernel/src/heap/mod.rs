@@ -114,6 +114,13 @@ unsafe impl GlobalAlloc for KernelHeap {
     }
 }
 
+/// (heap size, bytes currently allocated in 16-byte granules) for MEMINFO.
+pub(crate) fn stats() -> (u64, u64) {
+    let bitmap = HEAP.0.lock();
+    let used: u32 = bitmap.used.iter().map(|word| word.count_ones()).sum();
+    (HEAP_SIZE as u64, u64::from(used) * GRANULE as u64)
+}
+
 /// Map and publish the fixed heap before any Rust allocation can occur.
 ///
 /// # Safety

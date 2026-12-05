@@ -1,46 +1,83 @@
-# Paradox syscall ABI v1
+# Paradox syscall ABI (v2)
 
-Status: implemented and tested in QEMU. The ABI is interrupt-gate based:
-userspace executes `INT 0x80`; the kernel entry is at DPL 3.
+Status: implemented and tested in QEMU. v1 (PDX-007) calls are unchanged;
+PDX-008 adds calls 5..22 and `VERSION` now reports `2`. The single source of
+truth for numbers, structures and limits is `abi/src/lib.rs` (`paradox-abi`),
+used by both the kernel and `libparadox`.
 
 ## Calling convention
 
-- `RAX`: syscall number and return value
-- `RDI`, `RSI`, `RDX`: arguments
-- `RDX`: second return value for `IDS`
-- Negative return values are two's-complement Linux-style errno values
+- `INT 0x80` (interrupt gate, DPL 3). Interrupts stay disabled inside the
+  handler except while the caller is blocked or another thread runs.
+- `RAX`: number in, result out. `RDI`, `RSI`, `RDX`: arguments.
+- `RDX` out: second result for `IDS` (TID) and `UPTIME` (ticks).
+- Results `>= 0` succeed; negative results are `-errno`.
+- All other registers are preserved.
 
-| Number | Name | Arguments | Return |
+## Calls
+
+| Nr | Name | Arguments | Result |
 |---:|---|---|---|
-| 0 | `VERSION` | none | ABI version (`1`) |
-| 1 | `WRITE` | `RDI=user_address`, `RSI=length` | bytes written or negative errno |
-| 2 | `YIELD` | none | `0` after scheduling resumes |
-| 3 | `EXIT` | `RDI=status` | does not return |
-| 4 | `IDS` | none | `RAX=PID`, `RDX=TID` |
+| 0 | `VERSION` | - | ABI version (2) |
+| 1 | `DEBUG_WRITE` | ptr, len | v1 COM1 log `[user pid=N] text`; 1..128 printable bytes |
+| 2 | `YIELD` | - | 0 |
+| 3 | `EXIT` | status 0..255 | does not return; `EINVAL` if status > 255 |
+| 4 | `IDS` | - | PID; `RDX` = TID |
+| 5 | `READ` | handle, ptr, len | bytes read (<= 1024); 0 = EOF; blocks |
+| 6 | `WRITE` | handle, ptr, len | bytes written (<= 4096); pipes may block |
+| 7 | `CLOSE` | handle | 0 |
+| 8 | `SLEEP_MS` | ms (<= 600000) | 0, or `EINTR` if killed |
+| 9 | `UPTIME` | - | ms since boot; `RDX` = ticks (~100 Hz) |
+| 10 | `SPAWN` | `*SpawnRequest` | child PID |
+| 11 | `WAIT` | pid (0 = any child), `*ExitInfo`, nonblocking | collected PID; `EAGAIN` (nonblocking), `ECHILD`, `EPOWER` (init) |
+| 12 | `PROC_LIST` | `*ProcInfo`, max (<= 32) | count |
+| 13 | `THREAD_LIST` | `*ThreadInfo`, max (<= 32) | count |
+| 14 | `SYSINFO` | `*SysInfo` | 0 |
+| 15 | `BRK` | new end (0 = query) | heap end; `ENOMEM` past 512 pages |
+| 16 | `PIPE` | `*[u64; 2]` | 0; writes (read handle, write handle) |
+| 17 | `POWER` | 0 shutdown / 1 reboot | 0 (request to init); init: does not return; needs `POWER` |
+| 18 | `TTY_MODE` | 0 cooked / 1 raw | 0; needs `TTY_CONTROL` |
+| 19 | `KILL` | pid | 0; caller's descendants or self, any with `TTY_CONTROL`; never PID 1 |
+| 20 | `SET_FOREGROUND` | pid | 0; needs `TTY_CONTROL` |
+| 21 | `MEMINFO` | `*MemInfo` | 0 |
+| 22 | `DUP` | handle | new handle to the same object |
 
-Initial errno values:
+Structures (`repr(C)`, no padding): `SpawnRequest`, `ExitInfo`, `ProcInfo`,
+`ThreadInfo`, `SysInfo`, `MemInfo` in `abi/src/lib.rs`. `SpawnRequest`
+names the program (registry name, 1..32 bytes), NUL-separated arguments
+(<= 512 bytes), the parent handles to install as child 0/1/2 (`-1` =
+inherit the same number), and requested privileges (masked by the
+parent's).
 
-- `-14` (`BAD_ADDRESS`): invalid or inaccessible userspace pointer/range
-- `-22` (`INVALID_ARGUMENT`): invalid argument or output encoding
-- `-38` (`NO_SYSCALL`): unknown syscall number
+## Errors
 
-## Pointer validation
+`EPERM 1`, `ENOENT 2` (no such program), `ESRCH 3`, `EINTR 4`, `E2BIG 7`,
+`EBADF 9`, `ECHILD 10`, `EAGAIN 11` (resource limit / nonblocking),
+`ENOMEM 12`, `EFAULT 14`, `EINVAL 22`, `EMFILE 24`, `EPIPE 32`,
+`ENAMETOOLONG 36`, `ENOSYS 38` (unknown number), `EPOWER 200` (init only).
+v1 used `-14`, `-22`, `-38` for the same meanings.
 
-For `WRITE`, the kernel validates:
+## Pointer rules
 
-1. the start and `length` do not overflow;
-2. the address is canonical;
-3. the complete requested range is inside the data/stack region;
-4. every page is present and has effective `USER` and `WRITABLE` permissions;
-5. the kernel validates all pages before copying; and
-6. the output is bounded to 128 bytes and printable ASCII.
+Every pointer argument is checked before anything is copied or any effect
+happens:
 
-The syscall handler does not expose kernel addresses or pass raw userspace
-pointers through to memory helpers. Invalid pointers return `BAD_ADDRESS` instead
-of dereferencing the caller's virtual address.
+1. `ptr + len` must not overflow and must be canonical;
+2. the range must lie in the caller's private user range
+   (`0x80_0000_0000..0x100_0000_0000` for registry programs; PDX-007 demo
+   processes keep their data/stack-only rule);
+3. every page must be present with effective `USER`; outputs also need
+   `WRITABLE` (a code or rodata page is rejected as an output buffer);
+4. copies go through the kernel physical-window alias of each validated
+   frame, never through the raw user pointer.
 
-## Entry and return
+Failures return `EFAULT`; the kernel never faults on a user pointer.
+`utest attack` (bad-pointer) checks kernel addresses, the kernel image,
+NULL, wrap-around, unmapped pages and code-page outputs.
 
-`INT 0x80` uses the calling thread's TSS `RSP0` kernel stack. The interrupt
-frame is normalized in assembly and dispatch updates `RAX`/`RDX` for IRETQ
-return. `YIELD` and `EXIT` integrate with the existing scheduler.
+## Handles
+
+Integers 0..15 per process; userspace never sees kernel pointers. Kinds:
+console input, console output, console error, pipe read end, pipe write end.
+Children inherit 0/1/2 unless redirected in `SpawnRequest`. Closing the last
+writer of a pipe gives readers EOF; writing with no readers is `EPIPE`.

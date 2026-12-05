@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod arch;
 mod boot;
+mod console;
 mod heap;
 mod keyboard;
 mod memory;
@@ -82,7 +83,86 @@ fn scheduler_and_process_tests(arg: usize) {
     sched::selftest::run(arg);
     if !cfg!(feature = "test-stack-overflow") {
         process::demo::run();
+        start_userspace();
     }
+}
+
+/// PDX-008: after the boot self-tests, hand the screen to the console and
+/// start PID 1. Boot flow: memory -> heap -> interrupts -> scheduler ->
+/// process subsystem -> init -> shell.
+fn start_userspace() {
+    console::init();
+    let mut line = [0u8; 64];
+    console::kernel_line("CONAKE PARADOX OS");
+    console::kernel_line("");
+    console::kernel_line("Paradox Kernel v0.0.1 (x86_64)");
+    console::kernel_line("Kernel entered successfully.");
+    console::kernel_line(format_into(
+        &mut line,
+        format_args!(
+            "Memory initialized: {} MiB usable",
+            memory::usable_bytes() >> 20
+        ),
+    ));
+    console::kernel_line("Heap initialized");
+    console::kernel_line("Interrupts initialized");
+    console::kernel_line("Scheduler initialized");
+    console::kernel_line(format_into(
+        &mut line,
+        format_args!(
+            "Userspace initialized ({} programs)",
+            process::image::names().count()
+        ),
+    ));
+    console::kernel_line("");
+    console::kernel_line("Starting paradox-init...");
+    serial::write_str("[paradox] userspace: starting paradox-init\n");
+    if let Err(error) = process::start_init() {
+        panic!("starting paradox-init failed: errno {error}");
+    }
+}
+
+/// Final step of a shutdown or reboot requested through init.
+pub(crate) fn power_off(kind: u64) -> ! {
+    let reboot = kind == paradox_abi::power::REBOOT;
+    let _ = writeln!(
+        serial::Serial,
+        "[paradox] power: {}",
+        if reboot { "reboot" } else { "shutdown" }
+    );
+    console::kernel_line(if reboot {
+        "Rebooting..."
+    } else {
+        "Powering off..."
+    });
+    arch::x86_64::disable_interrupts_saved();
+    if reboot {
+        arch::x86_64::power::reboot();
+    }
+    arch::x86_64::power::shutdown();
+    console::kernel_line("System halted.");
+    serial::write_str("[paradox] power: halted (no ACPI power-off)\n");
+    arch::x86_64::halt_forever()
+}
+
+fn format_into<'a>(buffer: &'a mut [u8; 64], args: core::fmt::Arguments<'_>) -> &'a str {
+    struct Cursor<'a> {
+        buffer: &'a mut [u8],
+        len: usize,
+    }
+    impl Write for Cursor<'_> {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            let end = (self.len + text.len()).min(self.buffer.len());
+            let take = end - self.len;
+            self.buffer[self.len..end].copy_from_slice(&text.as_bytes()[..take]);
+            self.len = end;
+            Ok(())
+        }
+    }
+    let mut cursor = Cursor { buffer, len: 0 };
+    let _ = cursor.write_fmt(args);
+    let len = cursor.len;
+    core::str::from_utf8(&buffer[..len]).unwrap_or("")
 }
 
 fn spawn_or_panic(name: &'static str, entry: sched::ThreadEntry) {

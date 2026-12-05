@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "paradox-abi"
+version = "0.1.0"
+
+[[package]]
 name = "paradox-kernel"
 version = "0.0.1"
+dependencies = [
+ "paradox-abi",
+]

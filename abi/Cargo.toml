@@ -1,0 +1,9 @@
+[package]
+name = "paradox-abi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Paradox syscall ABI constants and structures shared by the kernel and userspace"
+
+[lib]
+path = "src/lib.rs"

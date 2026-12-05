@@ -7,6 +7,7 @@ pub mod paging;
 mod pic;
 mod pit;
 pub mod port;
+pub mod power;
 mod ps2;
 
 pub use interrupts::InterruptFrame;

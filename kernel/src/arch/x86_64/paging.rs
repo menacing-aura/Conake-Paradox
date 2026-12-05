@@ -419,6 +419,35 @@ impl UserAddressSpace {
         self.root.0.start()
     }
 
+    /// PDX-008: map one fresh zeroed private page at `address` (P4 slot 1
+    /// only) with `USER | flags`, returning its kernel physical-window alias.
+    /// Used by the image loader and BRK; also valid on the active root, as
+    /// new leaves need no TLB invalidation and the caller serializes access.
+    pub(crate) fn map_zeroed(
+        &mut self,
+        address: u64,
+        flags: PageFlags,
+    ) -> Result<*mut u8, MapError> {
+        if !(1 << 39..1 << 40).contains(&address) {
+            return Err(MapError::ProtectedRange);
+        }
+        if !address.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Misaligned);
+        }
+        let frame = self.allocate_owned().ok_or(MapError::OutOfFrames)?;
+        let alias = table(frame.start()).cast::<u8>();
+        // SAFETY: the fresh frame is private and reachable through the
+        // kernel's physical window; nothing maps it yet.
+        unsafe { alias.write_bytes(0, PAGE_SIZE as usize) };
+        self.map_owned_leaf(address, frame, PageFlags::USER | flags)?;
+        Ok(alias)
+    }
+
+    /// Physical frames owned by this address space (pages and tables).
+    pub(crate) fn owned_frames(&self) -> usize {
+        self.owned.len() + 1
+    }
+
     pub(crate) fn translate(&self, address: u64) -> Translation {
         if is_canonical(address) {
             translate_from(self.root_phys(), address)

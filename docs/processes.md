@@ -1,4 +1,9 @@
-# Paradox processes and userspace (PDX-007)
+# Paradox processes and userspace (PDX-007, extended by PDX-008)
+
+PDX-008 adds registry-loaded programs, the process table, WAIT, handles,
+pipes, BRK heaps, limits and power control; see docs/userspace.md. The
+PDX-007 sections below still describe the ring-3 entry, CR3/RSP0 switching
+and the fixed-layout demo processes, which are unchanged.
 
 Status: implemented and tested in QEMU (`-machine pc`, BIOS, one CPU) in debug
 and release. Not tested on real hardware.
@@ -55,8 +60,7 @@ user fault.
 
 Known limitations:
 
-- Fixed-page process layout and one initial thread.
-- No userspace loader or dynamic executable format.
+- One thread per process (PDX-008 limit).
+- No dynamic executable format (PXI1 registry images only; PDX-011).
 - No FPU/SSE state save/restore.
-- No general userspace heap or process creation ABI.
 - Single CPU only.

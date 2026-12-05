@@ -84,7 +84,17 @@ Boot self-test thread `sched-test` (`sched/selftest.rs`) and
 passes, a thread recurses into its guard page; expected
 `fatal exception: double fault vector=8 error=0x0` and halt with IF=0.
 
-## Intended process model (input to PDX-007, not implemented)
+## PDX-008 additions
+
+- `State::Blocked` and `sched::wait::WaitQueue` (block/wake without lost
+  wake-ups); `join` now blocks on the thread-exit queue instead of polling.
+- Sleeping threads sit in a deadline-ordered sleep queue drained by the timer.
+- Per-thread CPU ticks; `kill_process_threads` marks a process's threads and
+  wakes blocked/sleeping ones; they exit at the next return to ring 3.
+- `reschedule_if_idle` lets the keyboard IRQ switch straight to a woken
+  thread instead of waiting for the next tick.
+
+## Intended process model (input to PDX-007; implemented there, see docs/processes.md)
 
 Recorded now per the critic backlog so the scheduler does not harden around
 the wrong shape:

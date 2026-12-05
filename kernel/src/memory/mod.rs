@@ -66,6 +66,13 @@ pub fn allocate_page_table_frame() -> Option<PhysFrame> {
     FRAMES.lock().allocate_below(PHYS_WINDOW_LIMIT)
 }
 
+static USABLE_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Usable RAM reported at boot (bytes), for SYSINFO/MEMINFO.
+pub fn usable_bytes() -> u64 {
+    USABLE_BYTES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn frame_stats() -> FrameStats {
     FRAMES.lock().stats()
 }
@@ -208,6 +215,7 @@ pub fn init(magic: u32, info: u32) -> Result<MemorySummary, InitError> {
         features.no_execute,
         features.write_protect
     );
+    USABLE_BYTES.store(summary.usable, core::sync::atomic::Ordering::Relaxed);
     Ok(summary)
 }
 

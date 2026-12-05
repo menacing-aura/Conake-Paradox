@@ -190,6 +190,11 @@ extern "C" fn dispatch(frame: &mut InterruptFrame) {
             if let Some(key) = scancode.and_then(keyboard::decode_scancode) {
                 let _ = writeln!(serial::Serial, "[paradox] key: {key}");
             }
+            // PDX-008: the same scancode also feeds the console line discipline.
+            if let Some(key) = scancode.and_then(|code| CONSOLE_KEYS.lock().feed(code)) {
+                crate::console::key(key);
+                crate::sched::reschedule_if_idle();
+            }
         }
         pic::SPURIOUS_MASTER_VECTOR | pic::SPURIOUS_SLAVE_VECTOR => pic::handle_spurious(vector),
         _ if frame.cpl() == 3 => {
@@ -207,7 +212,14 @@ extern "C" fn dispatch(frame: &mut InterruptFrame) {
         }
         _ => fatal_exception(frame),
     }
+    // Returning to ring 3: a killed process ends here instead.
+    if frame.cpl() == 3 {
+        crate::process::exit_if_killed();
+    }
 }
+
+static CONSOLE_KEYS: crate::sync::IrqLock<keyboard::Decoder> =
+    crate::sync::IrqLock::new(keyboard::Decoder::new());
 
 fn fatal_exception(frame: &InterruptFrame) -> ! {
     let name = match frame.vector {

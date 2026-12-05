@@ -715,10 +715,13 @@ The project manager will review the actual branch before marking the next task R
 .
 ├── .cargo/
 │   └── config.toml
+├── abi/                     # paradox-abi: syscall numbers/structs shared with userspace (PDX-008)
+│   └── src/lib.rs
 ├── boot/
 │   └── grub/grub.cfg        # temporary Multiboot2 loader config (GRUB)
 ├── kernel/
 │   ├── Cargo.toml
+│   ├── build.rs             # builds user/, packs PXI1 images, embeds the registry (PDX-008)
 │   ├── linker.ld
 │   └── src/
 │       ├── arch/
@@ -734,6 +737,7 @@ The project manager will review the actual branch before marking the next task R
 │       │       ├── pic.rs
 │       │       ├── pit.rs
 │       │       ├── port.rs
+│       │       ├── power.rs   # QEMU ACPI power-off, 8042 reset (PDX-008)
 │       │       └── ps2.rs
 │       ├── boot/
 │       │   ├── mod.rs
@@ -741,7 +745,8 @@ The project manager will review the actual branch before marking the next task R
 │       ├── heap/
 │       │   ├── mod.rs         # fixed mapped heap and GlobalAlloc
 │       │   └── selftest.rs    # boot heap checks and deliberate OOM
-│       ├── keyboard.rs
+│       ├── console.rs         # VGA terminal + COM2 mirror, TTY line discipline (PDX-008)
+│       ├── keyboard.rs        # scancode decoders (PDX-003 log + PDX-008 console keys)
 │       ├── main.rs
 │       ├── memory/
 │       │   ├── frame.rs       # 4 KiB bitmap frame allocator
@@ -749,17 +754,28 @@ The project manager will review the actual branch before marking the next task R
 │       │   ├── mod.rs         # init, physical window, public API
 │       │   ├── selftest.rs    # deterministic boot memory checks
 │       │   └── vm.rs          # arch-neutral map/unmap/translate
+│       ├── process/
+│       │   ├── mod.rs         # processes, table, spawn/exit/wait/kill, BRK (PDX-007/008)
+│       │   ├── demo.rs        # PDX-007 fixed-layout ring-3 demo
+│       │   ├── handle.rs      # per-process handle tables (PDX-008)
+│       │   ├── image.rs       # embedded program registry, PXI1 parser (PDX-008)
+│       │   └── pipe.rs        # bounded blocking pipes (PDX-008)
 │       ├── sched/
 │       │   ├── mod.rs         # round-robin scheduler, thread API (PDX-006)
 │       │   ├── selftest.rs    # boot scheduler checks, stack-overflow test
-│       │   └── stack.rs       # guarded kernel stacks
+│       │   ├── stack.rs       # guarded kernel stacks
+│       │   └── wait.rs        # wait queues (PDX-008)
+│       ├── syscall.rs         # INT 0x80 ABI v1 (PDX-007) + v2 calls (PDX-008)
 │       ├── serial.rs
 │       ├── sync.rs            # interrupt-safe spin lock
 │       └── vga.rs
 ├── docs/
 │   ├── heap.md                # PDX-005 heap design, bounds, and tests
 │   ├── memory.md              # PDX-004 design, migration plan, assumptions
-│   └── scheduler.md           # PDX-006 threads, scheduling, process-model notes
+│   ├── processes.md           # PDX-007 process model, ring 3, CR3/RSP0
+│   ├── scheduler.md           # PDX-006 threads, scheduling, wait queues
+│   ├── syscalls.md            # syscall ABI v2
+│   └── userspace.md           # PDX-008 init, libparadox, console, shell, limits
 ├── tools/
 │   ├── build-image.sh
 │   ├── run-qemu.sh
@@ -767,7 +783,13 @@ The project manager will review the actual branch before marking the next task R
 │   ├── test-heap.py
 │   ├── test-interrupts.py
 │   ├── test-memory.py
-│   └── test-scheduler.py
+│   ├── test-processes.py
+│   ├── test-scheduler.py
+│   └── test-shell.py          # PDX-008 interactive QEMU session (QMP keyboard, COM2)
+├── user/                      # userspace workspace: libparadox + registry programs (PDX-008)
+│   ├── Cargo.toml
+│   ├── link.ld
+│   └── src/{lib.rs,sys.rs,io.rs,process.rs,time.rs,alloc_impl.rs,bin/*.rs}
 ├── .gitignore
 ├── AGENTS.md
 ├── Cargo.lock

@@ -4,7 +4,7 @@ Conake Paradox OS is a private, experimental operating system built from scratch
 
 It is **not a Linux distribution**. The project starts with an independent x86_64 kernel and will grow into its own userspace, graphics stack, package format, app platform, and Paradox Shell.
 
-## Current milestone — PDX-007
+## Current milestone — PDX-008
 
 - [x] Freestanding Rust kernel source
 - [x] VGA text output primitive
@@ -20,6 +20,9 @@ It is **not a Linux distribution**. The project starts with an independent x86_6
 - [x] Process abstraction, separate P4 address spaces, and ring-3 threads
 - [x] TSS RSP0 switching, CR3 switching, syscall ABI, pointer validation
 - [x] Intentional userspace fault isolation in QEMU (see [process model](docs/processes.md), [syscall ABI](docs/syscalls.md))
+- [x] PID 1 `paradox-init`, `libparadox` runtime, embedded program registry (PXI1 images)
+- [x] Console/TTY (VGA terminal + COM2 mirror), blocking keyboard READ, interactive Paradox Shell
+- [x] Spawn/wait/exit status, process table and cleanup, user heap (BRK), wait queues, handles, pipes, limits, crash reports, shutdown/reboot through init — tested in QEMU (see [userspace](docs/userspace.md))
 - [ ] Graphical compositor
 - [ ] Paradox Hub app store
 
@@ -29,10 +32,11 @@ Boot chain: QEMU (SeaBIOS) -> GRUB 2 (temporary Multiboot2 loader, isolated in `
 -> `_paradox_boot32` trampoline (`kernel/src/arch/x86_64/boot.s`, enters long mode)
 -> Rust `_start()`.
 
-Host tools (Debian/Ubuntu):
+Host tools (Debian/Ubuntu). `gcc` (any host `cc`) is needed because
+`kernel/build.rs` builds the userspace programs in `user/` and embeds them:
 
 ```bash
-sudo apt-get install qemu-system-x86 grub-common grub-pc-bin xorriso mtools python3
+sudo apt-get install qemu-system-x86 grub-common grub-pc-bin xorriso mtools python3 gcc
 curl -sSf https://sh.rustup.rs | sh   # rust-toolchain.toml selects stable
 ```
 
@@ -54,7 +58,12 @@ tools/run-qemu.sh                # VGA window + COM1 on this terminal
 tools/run-qemu.sh --headless      # COM1 output in the terminal
 ```
 
-## Verify PDX-002 through PDX-007
+The VGA window is the Paradox console: after the boot self-tests, init starts
+the shell there (type `help`). For a headless shell, add a second serial port
+and attach a terminal to it, e.g. `-serial file:com1.log -serial stdio`
+(keyboard input still comes from the VGA window or QMP; COM2 is output only).
+
+## Verify PDX-002 through PDX-008
 
 Run the boot, interrupt, memory, heap, and separate failure-path checks against
 both profiles.
@@ -66,6 +75,14 @@ cargo build --release
 cargo clippy
 
 cargo clippy --all-features -- -D warnings
+
+# userspace workspace (user/), same flags kernel/build.rs uses
+UF=$(printf -- "-C\x1frelocation-model=pic\x1f-C\x1flink-arg=--no-pie\x1f-C\x1flink-arg=-T$PWD/user/link.ld")
+(cd user && cargo fmt -- --check)
+for f in "" --release; do
+    (cd user && CARGO_ENCODED_RUSTFLAGS="$UF" cargo clippy $f --bins --target x86_64-unknown-none \
+        --target-dir ../target/user-clippy -- -D warnings)
+done
 
 for profile in debug release; do
     tools/build-image.sh "$profile"
@@ -84,10 +101,21 @@ for profile in debug release; do
     tools/test-scheduler.py --stack-overflow
     tools/build-image.sh "$profile"
     tools/test-processes.py
+    tools/test-shell.py                  # PDX-008 interactive session, then shutdown
+    tools/test-shell.py --reboot         # PDX-008 short session, then reboot
     tools/build-image.sh "$profile" --user-fault
     tools/test-processes.py --user-fault
 done
 ```
+
+The PDX-008 shell test boots with COM1 (kernel log) and COM2 (console
+mirror), types through the QMP keyboard, and checks PID 1 and the shell,
+blocking READ (CPU idles in HLT with IF=1), quoting and `$?`, every builtin
+class, registry programs, pipes, the user heap, process isolation, 13
+malicious actions (`utest attack`), crash reports, Ctrl+C on a spinning
+program, line editing and history, zero frame/kernel-heap leak over 20
+launches (`utest spawnloop 20`), no zombies afterwards, and shutdown (ACPI
+power-off) or reboot (reset) through init. Design: `docs/userspace.md`.
 
 The PDX-006 scheduler test checks the exact cooperative interleaving of
 threads A, B and C, timer preemption of two threads that never yield, thread

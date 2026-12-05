@@ -14,6 +14,9 @@ test-heap-oom = []
 # PDX-006: overflow a kernel thread stack into its guard page (expects #DF).
 test-stack-overflow = []
 
+[dependencies]
+paradox-abi = { path = "../abi" }
+
 [[bin]]
 name = "paradox-kernel"
 path = "src/main.rs"
