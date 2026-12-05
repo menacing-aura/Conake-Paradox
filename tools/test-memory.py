@@ -9,9 +9,6 @@ unmapped scratch page raises #PF with CR2 = the scratch address.
 """
 
 import argparse
-import sys
-
-sys.dont_write_bytecode = True
 import importlib.util
 from pathlib import Path
 import re
@@ -20,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 
+sys.dont_write_bytecode = True  # do not leave __pycache__ in tools/
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("pdx003", HERE / "test-interrupts.py")
 pdx003 = importlib.util.module_from_spec(spec)
