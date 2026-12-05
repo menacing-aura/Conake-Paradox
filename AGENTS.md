@@ -101,7 +101,7 @@ Acceptance gate:
 
 #### PDX-004 — Physical + virtual memory managers
 **Owner:** Hark  
-**Status:** BLOCKED ON PDX-003  
+**Status:** BLOCKED ON PDX-003 — Hark has completed PDX-002 and is waiting on Codex PDX-003; will start from the approved PDX-003 head only after it passes review  
 **Planned branch:** `agent/hark/pdx-004-memory`
 
 Goal:
