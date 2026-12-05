@@ -27,9 +27,10 @@ The long-term target is an independent Paradox kernel, Paradox userspace, Parado
 
 ## Current state
 
-Current kernel version is **v0.0.1**. PDX-005 is integrated in
-`dev/paradox-kernel-current`, and the PDX-006 scheduler branch awaits project
-review.
+Current kernel version is **v0.0.1**. PDX-002 through PDX-007 are approved
+and integrated in `dev/paradox-kernel-current` (`f67f4e6`). PDX-008
+(userspace foundation + shell) is in progress on
+`agent/hark/pdx-008-userspace-foundation`.
 
 The repository currently contains:
 
@@ -42,8 +43,9 @@ The repository currently contains:
 - Kernel GDT/TSS, IDT, legacy PIC/PIT, and PS/2 keyboard IRQs.
 - Physical frame allocation and 4 KiB virtual memory mappings.
 - A fixed kernel heap with Rust `alloc` support.
-- A preemptive round-robin scheduler with kernel threads on guarded stacks
-  (PDX-006 branch).
+- A preemptive round-robin scheduler with kernel threads on guarded stacks.
+- Ring-3 processes with private address spaces and the INT 0x80 syscall ABI v1
+  (PDX-007).
 - A custom linker script.
 - Rust bare-metal target configuration for `x86_64-unknown-none`.
 
@@ -147,7 +149,7 @@ Acceptance gate:
 
 #### PDX-006 — Scheduler + kernel threads
 - **Owner:** Hark (assigned by the project owner/manager, 2026-12-04)
-- **Status:** APPROVED — scheduler architecture and QEMU verification reviewed; ready for integration
+- **Status:** APPROVED (manager approval `3290149f6c1281cd4ff189d302efccbd10e6d756`) and INTEGRATED into `dev/paradox-kernel-current`
 - **Branch:** `agent/hark/pdx-006-scheduler`
 - **Base:** `dev/paradox-kernel-current` @ `8545b98ad7295a8cf1094f26691deacd1d1e7c06`
 
@@ -164,7 +166,7 @@ Acceptance gate:
 
 #### PDX-007 — Processes + syscalls
 - **Owner:** Codex + GitHub Copilot continuation
-- **Status:** APPROVED — Ring 3, isolated address spaces, syscall ABI, pointer validation, and user-fault isolation reviewed
+- **Status:** APPROVED (latest manager-approved tip `f67f4e62a9b3c633be3846f2fea350f4dd072cec`) and INTEGRATED into `dev/paradox-kernel-current` by Hark on 2026-12-04 (fast-forward; full PDX-002..007 debug/release regression passed)
 - **Branch:** `agent/codex/pdx-007-processes-syscalls`
 - **Verified remote head before manager doc fixes:** `acce8a8315cc00e82a2de5e0ff4e973284f01522`
 
@@ -180,6 +182,35 @@ Acceptance evidence:
 - two-process userspace execution verified
 - intentional user-fault isolation verified
 - process/syscall documentation added
+
+#### PDX-008 — Paradox Userspace Foundation + Shell
+- **Owner:** Hark (assigned by the project owner/manager, 2026-12-04)
+- **Status:** IN PROGRESS
+- **Branch:** `agent/hark/pdx-008-userspace-foundation`
+- **Base:** `dev/paradox-kernel-current` @ `f67f4e62a9b3c633be3846f2fea350f4dd072cec` (PDX-007 integrated)
+
+Goal: the first usable Paradox userspace environment. PID 1 `paradox-init`,
+initial `libparadox` runtime and syscall wrappers, console/TTY with blocking
+keyboard input, interactive shell, process spawn/wait/exit status, process
+table, process cleanup, userspace heap, wait queues, handle tables, a simple
+pipe IPC primitive, resource limits, crash reporting, uptime/system info APIs,
+an embedded userspace program registry, init -> shell boot, and
+reboot/shutdown groundwork. Builds on PDX-007 (Ring 3, CR3/RSP0 switching,
+INT 0x80 ABI v1) without redesigning it.
+
+Out of scope: storage, filesystems, final executable/package format (PDX-009+).
+
+Acceptance gate (debug and release, QEMU):
+- PID 1 starts and launches the shell in ring 3
+- keyboard input reaches the shell through a blocking read syscall
+- command parsing and multiple commands work
+- process spawning, waiting and exit status work
+- process memory separation and the user heap work
+- process resources reclaim; no frame leak over repeated launches
+- invalid pointers and malicious programs cannot hurt the kernel
+- a crashing process does not kill the kernel
+- scheduler stays preemptive and idle stays interrupt-driven
+- PDX-002 through PDX-007 tests still pass
 
 ### Critic review backlog — Grok review notes
 
