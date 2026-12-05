@@ -245,8 +245,7 @@ Acceptance gate:
 - **Owner:** Codex
 - **Branch:** `agent/codex/pdx-009-storage`
 - **Base:** `agent/hark/pdx-008h-address-space-hardening` @ `38f8729f1aa86979ffa668df81d3be04f6cf8e03`
-- **Status:** QEMU VERIFIED — pending project review. Integration requires
-  manager clearance of the PDX-008H real-hardware checkpoint.
+- **Status:** APPROVED IN QEMU — storage abstraction, ATA PIO path, bounds/error handling, disposable-disk verification, and full regression evidence reviewed. DO NOT integrate until the PDX-008H real-hardware checkpoint is cleared.
 - **Goal:** provide kernel block I/O and a safe userspace metadata query.
 
 ### Critic review backlog — Grok review notes
