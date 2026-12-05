@@ -56,8 +56,8 @@ absent, so the older single-serial QEMU tests are unaffected.
 
 ## Program registry and PXI1 images
 
-No storage exists yet (PDX-009+), so `kernel/build.rs` builds the `user/`
-workspace for `x86_64-unknown-none` (PIC code linked static, non-PIE, at
+Programs are still embedded in the kernel image. `kernel/build.rs` builds
+the `user/` workspace for `x86_64-unknown-none` (PIC code linked static, non-PIE, at
 `0x80_0000_0000` with `user/link.ld`) and converts each ELF into a PXI1
 image: header (magic, segment count, entry, stack pages) plus segments
 (vaddr, memory size, file bytes, R/W/X). The build rejects dynamic
@@ -117,12 +117,15 @@ Line editor: insert at cursor, Backspace, Delete, Left/Right, Home/End
 Ctrl+L clears. Tokenizer: whitespace, `"double"` (with `\` escapes and `$?`),
 `'single'`, `\` escapes, `$?` = last status, `|` pipes two programs.
 
-Builtins: `help echo clear version uname [-a] about pid tid uptime mem ps
+Builtins: `help echo clear version uname [-a] about pid tid uptime mem diskinfo ps
 threads sleep N[ms|s] history programs kill PID run PROGRAM exit [N]
 shutdown reboot crash-test`, plus `panic-test` in debug builds. Any other
 word runs the registry program of that name in the foreground; the shell
 prints crash reports such as
 `Process 49 crashed: page fault at 0x0 (rip=0x8000001af2, error=0x5)`.
+
+`diskinfo` reports read-only block-device metadata through ABI v2
+`STORAGE_INFO`. See [storage.md](storage.md).
 
 ## Init
 

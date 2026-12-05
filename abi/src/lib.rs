@@ -4,7 +4,8 @@
 //! `RAX` = number and return value, `RDI`, `RSI`, `RDX` = arguments,
 //! `RDX` = second return value where documented. Negative returns are
 //! `-errno`. Numbers 0..=4 are the original v1 calls and keep their meaning.
-//! PDX-008 adds calls 5..=22 and reports ABI version 2. See docs/syscalls.md.
+//! PDX-008 adds calls 5..=22 and reports ABI version 2. PDX-009 adds
+//! STORAGE_INFO without changing existing calls. See docs/syscalls.md.
 
 #![no_std]
 
@@ -36,8 +37,10 @@ pub mod nr {
     pub const SET_FOREGROUND: u64 = 20;
     pub const MEMINFO: u64 = 21;
     pub const DUP: u64 = 22;
+    /// Public block-device metadata: `(index, *StorageInfo)` -> 0.
+    pub const STORAGE_INFO: u64 = 23;
     /// One past the highest defined number.
-    pub const COUNT: u64 = 23;
+    pub const COUNT: u64 = 24;
 }
 
 pub mod errno {
@@ -51,6 +54,7 @@ pub mod errno {
     pub const EAGAIN: i64 = 11;
     pub const ENOMEM: i64 = 12;
     pub const EFAULT: i64 = 14;
+    pub const ENODEV: i64 = 19;
     pub const EINVAL: i64 = 22;
     pub const EMFILE: i64 = 24;
     pub const EPIPE: i64 = 32;
@@ -71,6 +75,7 @@ pub mod errno {
             EAGAIN => "resource limit reached",
             ENOMEM => "out of memory",
             EFAULT => "bad address",
+            ENODEV => "no such device",
             EINVAL => "invalid argument",
             EMFILE => "too many handles",
             EPIPE => "broken pipe",
@@ -242,6 +247,35 @@ pub struct MemInfo {
     pub caller_pages: u64,
     pub caller_heap_bytes: u64,
 }
+
+/// Bits in [`StorageInfo::flags`].
+pub mod storage_flags {
+    pub const READ_ONLY: u64 = 1 << 0;
+    pub const FLUSH: u64 = 1 << 1;
+}
+
+/// Public snapshot of one block device. The model is NUL-padded ASCII.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageInfo {
+    pub block_count: u64,
+    pub block_size: u64,
+    pub flags: u64,
+    pub model: [u8; 40],
+}
+
+impl Default for StorageInfo {
+    fn default() -> Self {
+        Self {
+            block_count: 0,
+            block_size: 0,
+            flags: 0,
+            model: [0; 40],
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<StorageInfo>() == 64);
 
 /// Trim a fixed NUL-padded name field.
 pub fn name_str(bytes: &[u8]) -> &str {

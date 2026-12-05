@@ -4,7 +4,7 @@ Conake Paradox OS is a private, experimental operating system built from scratch
 
 It is **not a Linux distribution**. The project starts with an independent x86_64 kernel and will grow into its own userspace, graphics stack, package format, app platform, and Paradox Shell.
 
-## Current milestone — PDX-008
+## Current milestone — PDX-009
 
 - [x] Freestanding Rust kernel source
 - [x] VGA text output primitive
@@ -23,6 +23,7 @@ It is **not a Linux distribution**. The project starts with an independent x86_6
 - [x] PID 1 `paradox-init`, `libparadox` runtime, embedded program registry (PXI1 images)
 - [x] Console/TTY (VGA terminal + COM2 mirror), blocking keyboard READ, interactive Paradox Shell
 - [x] Spawn/wait/exit status, process table and cleanup, user heap (BRK), wait queues, handles, pipes, limits, crash reports, shutdown/reboot through init — tested in QEMU (see [userspace](docs/userspace.md))
+- [x] Kernel block devices, ATA PIO on QEMU PC, and the shell's `diskinfo` (see [storage](docs/storage.md))
 - [ ] Graphical compositor
 - [ ] Paradox Hub app store
 
@@ -63,18 +64,19 @@ the shell there (type `help`). For a headless shell, add a second serial port
 and attach a terminal to it, e.g. `-serial file:com1.log -serial stdio`
 (keyboard input still comes from the VGA window or QMP; COM2 is output only).
 
-## Verify PDX-002 through PDX-008H
+## Verify PDX-002 through PDX-009
 
-Run the boot, interrupt, memory, heap, and separate failure-path checks against
-both profiles.
+Run the boot, interrupts, memory, heap, scheduler, userspace, address-space,
+and storage checks against both profiles.
 
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
 cargo build
 cargo build --release
-cargo clippy
-
+cargo clippy -- -D warnings
+cargo clippy --release -- -D warnings
 cargo clippy --all-features -- -D warnings
+cargo clippy --release --all-features -- -D warnings
 
 # userspace workspace (user/), same flags kernel/build.rs uses
 UF=$(printf -- "-C\x1frelocation-model=pic\x1f-C\x1flink-arg=--no-pie\x1f-C\x1flink-arg=-T$PWD/user/link.ld")
@@ -108,8 +110,16 @@ for profile in debug release; do
     tools/test-processes.py --user-fault
     tools/build-image.sh "$profile" --identity-fault
     tools/test-address-space.py --identity-fault
+    tools/build-image.sh "$profile" --storage-test
+    tools/test-storage.py
 done
 ```
+
+The PDX-009 storage runner generates a temporary raw ATA disk. It checks
+capacity, deterministic reads and write persistence, and verifies every
+untouched sector on the host after QEMU shuts down. A disk with an altered
+fixture signature must stay byte-for-byte unchanged. The runner exercises
+the shell's read-only `diskinfo` query with and without a disk.
 
 The PDX-008H address-space test checks that the kernel runs on its own root
 (kernel image at its 1 MiB link address, higher-half direct map at

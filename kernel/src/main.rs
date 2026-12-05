@@ -12,6 +12,7 @@ mod memory;
 mod process;
 mod sched;
 mod serial;
+mod storage;
 mod sync;
 mod syscall;
 mod vga;
@@ -93,13 +94,14 @@ fn scheduler_and_process_tests(arg: usize) {
     sched::selftest::run(arg);
     if !cfg!(feature = "test-stack-overflow") {
         process::demo::run();
+        storage::init();
         start_userspace();
     }
 }
 
 /// PDX-008: after the boot self-tests, hand the screen to the console and
 /// start PID 1. Boot flow: memory -> heap -> interrupts -> scheduler ->
-/// process subsystem -> init -> shell.
+/// storage -> process subsystem -> init -> shell.
 fn start_userspace() {
     console::init();
     let mut line = [0u8; 64];

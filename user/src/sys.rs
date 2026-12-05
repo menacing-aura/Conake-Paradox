@@ -1,7 +1,9 @@
 //! Raw syscall wrappers (INT 0x80, see paradox_abi and docs/syscalls.md).
 
 use core::arch::asm;
-use paradox_abi::{nr, ExitInfo, MemInfo, ProcInfo, SpawnRequest, SysInfo, ThreadInfo};
+use paradox_abi::{
+    nr, ExitInfo, MemInfo, ProcInfo, SpawnRequest, StorageInfo, SysInfo, ThreadInfo,
+};
 
 pub type Result<T> = core::result::Result<T, i64>;
 
@@ -133,6 +135,18 @@ pub fn sysinfo() -> Result<SysInfo> {
 pub fn meminfo() -> Result<MemInfo> {
     let mut info = MemInfo::default();
     call(nr::MEMINFO, &mut info as *mut MemInfo as u64, 0, 0)?;
+    Ok(info)
+}
+
+/// Read one registered block device's public metadata by index.
+pub fn storage_info(index: u64) -> Result<StorageInfo> {
+    let mut info = StorageInfo::default();
+    call(
+        nr::STORAGE_INFO,
+        index,
+        &mut info as *mut StorageInfo as u64,
+        0,
+    )?;
     Ok(info)
 }
 
