@@ -103,7 +103,7 @@ Acceptance gate:
 
 #### PDX-004 — Physical + virtual memory managers
 - **Owner:** Hark
-- **Status:** BLOCKED ON PDX-003 REVIEW — Hark will start from the approved PDX-003 head
+- **Status:** BLOCKED ON MANAGER REVIEW of `dev/paradox-kernel-current`
 - **Planned branch:** `agent/hark/pdx-004-memory`
 
 Goal:
@@ -313,8 +313,9 @@ Files changed:
   kernel/src/arch/x86_64/{mod.rs,gdt.rs,interrupts.rs,interrupts.s,pic.rs,pit.rs,ps2.rs},
   tools/{build-image.sh,test-boot.sh,test-interrupts.py}, README.md, AGENTS.md
 Recommended next step:
-  Review the PDX-003 branch and QEMU evidence. After project approval, Hark
-  can branch PDX-004 from the approved tip and define the boot/memory-map interface.
+  Review dev/paradox-kernel-current and its QEMU evidence. Once the manager
+  approves the branch and marks PDX-004 READY, Hark can branch from the
+  reviewed integration commit.
 ```
 
 ### Coordination rules
@@ -625,9 +626,11 @@ Do not weaken memory safety or privilege boundaries merely to make a demo easier
 
 Default branch: `main`
 
-Current early-development branch:
-
-`dev/paradox-kernel-v0.0.1`
+`dev/paradox-kernel-current` carries the original PDX-002 and PDX-003 commits.
+After manager approval, use the approved commit on this branch as the latest
+development base for new kernel milestone branches. Keep the Hark and Codex
+milestone branches as historical references. The integration branch is pending
+manager review.
 
 Treat `main` as the stable integration branch.
 
