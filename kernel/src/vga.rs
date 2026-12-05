@@ -54,6 +54,15 @@ pub fn write_line(row: usize, text: &str, foreground: Color) {
     }
 }
 
+/// Write `text` and fill the rest of the row with `background` (fatal screens).
+pub fn write_line_padded(row: usize, text: &str, foreground: Color, background: Color) {
+    let bytes = text.as_bytes();
+    for column in 0..WIDTH {
+        let byte = bytes.get(column).copied().unwrap_or(b' ');
+        write_cell(row, column, byte, foreground, background);
+    }
+}
+
 fn write_cell(row: usize, column: usize, byte: u8, foreground: Color, background: Color) {
     if row >= HEIGHT || column >= WIDTH {
         return;

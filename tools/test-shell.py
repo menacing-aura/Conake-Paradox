@@ -8,6 +8,9 @@ parsing, builtins, programs from the embedded registry, spawn/wait/exit
 status, pipes, the user heap, process isolation, malicious programs, crash
 reporting, Ctrl+C, line editing and history, frame-leak checks over repeated
 launches, and finally `shutdown` (or `reboot` with --reboot) through init.
+Also checks the PDX-008H boot checkpoints 1-9 and the platform line.
+--bare-metal hides the CPUID hypervisor bit (as on real hardware): shutdown
+must only halt, without writing QEMU's emulated power-off ports.
 """
 
 import argparse
@@ -106,7 +109,7 @@ class Guest:
 def check_session(guest, monitor, mode):
     guest.wait_for(r"CONAKE PARADOX OS\n")
     for line in ("Kernel entered successfully.", "Scheduler initialized",
-                 "Starting paradox-init...", "paradox-init: running as PID 1",
+                 "Boot checkpoints 1-7 passed", "Starting paradox-init...", "paradox-init: running as PID 1",
                  "Starting Paradox Shell...", "Paradox Shell 0.1",
                  'Type "help" for commands.'):
         guest.wait_for(re.escape(line) + r"\n")
@@ -116,6 +119,14 @@ def check_session(guest, monitor, mode):
         raise RuntimeError("PID 1 was not paradox-init")
     if not re.search(r"^\[paradox\] spawn: shell pid=\d+ parent=1 ", log, re.MULTILINE):
         raise RuntimeError("shell was not started by init")
+    # PDX-008H: all nine hardware checkpoints, in order.
+    numbers = [int(n) for n in re.findall(r"^\[paradox\] checkpoint (\d)/9: ", log, re.MULTILINE)]
+    if numbers != list(range(1, 10)):
+        raise RuntimeError(f"boot checkpoints out of order or missing: {numbers}")
+    platform = "bare metal" if mode == "bare-metal" else "QEMU/KVM"
+    if f"Platform: {platform}" not in guest.console():
+        raise RuntimeError(f"console does not report platform {platform}")
+    print(f"ok: checkpoints 1-9 in order; platform reported as {platform}")
     # The shell is blocked in READ: the CPU must idle in HLT with IF=1.
     pdx003.wait_for_halt(monitor, interrupts_enabled=True)
     print("ok: boot to shell; idle HLT with IF=1 while the shell waits for input")
@@ -193,6 +204,20 @@ def check_session(guest, monitor, mode):
     print("ok: no leaked or zombie processes")
 
 
+def check_bare_metal_shutdown(guest, monitor):
+    """Without the hypervisor bit the kernel must not write the QEMU PM1a
+    ports: shutdown halts with a message and QEMU sees no power-off."""
+    guest.type("shutdown\n")
+    guest.wait_for(r"System halted\. It is safe to turn the power off\.")
+    if "[paradox] power: halted (no ACPI power-off)" not in guest.kernel_log():
+        raise RuntimeError("kernel did not report the halt")
+    pdx003.wait_for_halt(monitor, interrupts_enabled=False)
+    status = pdx003.command(monitor, "query-status")
+    if status.get("status") != "running":
+        raise RuntimeError(f"QEMU left the running state: {status}")
+    print("ok: bare-metal shutdown halts without touching the QEMU power ports")
+
+
 def check_power(guest, monitor, qemu, reboot):
     command = "reboot" if reboot else "shutdown"
     guest.type(command + "\n")
@@ -227,6 +252,7 @@ def run(iso, mode, keep=None):
         address = Path(directory) / "qmp.sock"
         qemu = subprocess.Popen([
             "qemu-system-x86_64", "-machine", "pc", "-m", "128M", "-smp", "1",
+            *(["-cpu", "qemu64,hypervisor=off"] if mode == "bare-metal" else []),
             "-cdrom", str(iso), "-boot", "d", "-display", "none",
             "-no-reboot", "-no-shutdown", "-S",
             "-serial", f"file:{com1}", "-serial", f"file:{com2}",
@@ -244,7 +270,10 @@ def run(iso, mode, keep=None):
                     guest = Guest(monitor, com1, com2)
                     check_session(guest, monitor, mode)
                     guest.alive()
-                    check_power(guest, monitor, qemu, reboot=(mode == "reboot"))
+                    if mode == "bare-metal":
+                        check_bare_metal_shutdown(guest, monitor)
+                    else:
+                        check_power(guest, monitor, qemu, reboot=(mode == "reboot"))
                     if qemu.poll() is None:
                         monitor.write(b'{"execute":"quit"}\n')
                         monitor.flush()
@@ -267,17 +296,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iso", type=Path)
     parser.add_argument("--reboot", action="store_true", help="short session, then reboot")
+    parser.add_argument("--bare-metal", action="store_true",
+                        help="hide the hypervisor CPUID bit: short session, shutdown must only halt")
     parser.add_argument("--keep-logs", type=Path, help="copy the console and kernel logs here")
     args = parser.parse_args()
     iso = (args.iso or HERE.parent / "target" / "paradox.iso").resolve()
     try:
         if not iso.is_file():
             raise RuntimeError(f"image missing: {iso} (run tools/build-image.sh first)")
-        run(iso, "reboot" if args.reboot else "full", args.keep_logs)
+        mode = "bare-metal" if args.bare_metal else "reboot" if args.reboot else "full"
+        run(iso, mode, args.keep_logs)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
-    print("PASS: PDX-008 userspace shell test" + (" (reboot)" if args.reboot else " (shutdown)"))
+    suffix = " (bare-metal power path)" if args.bare_metal else " (reboot)" if args.reboot else " (shutdown)"
+    print("PASS: PDX-008 userspace shell test" + suffix)
     return 0
 
 

@@ -6,6 +6,7 @@ mod interrupts;
 pub mod paging;
 mod pic;
 mod pit;
+pub mod platform;
 pub mod port;
 pub mod power;
 mod ps2;
@@ -101,6 +102,13 @@ pub fn multiboot2_handoff() -> (u32, u32) {
     }
 }
 
+static PS2_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// False when the PS/2 controller did not initialize (no keyboard input).
+pub fn ps2_ok() -> bool {
+    PS2_OK.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Initialize the bootstrap CPU and the QEMU PC interrupt devices.
 ///
 /// # Safety
@@ -119,8 +127,16 @@ pub unsafe fn init_interrupts() {
 
     pic::init();
     pit::init();
+    // PDX-008H: a machine without a working i8042 (USB-only, no legacy
+    // emulation) still boots to the shell so the checkpoint can record it.
     if let Err(error) = ps2::init() {
-        panic!("PS/2 initialization failed: {error}");
+        PS2_OK.store(false, core::sync::atomic::Ordering::Relaxed);
+        let _ = core::fmt::Write::write_fmt(
+            &mut crate::serial::Serial,
+            format_args!(
+                "[paradox] PS/2 initialization failed: {error}; continuing without keyboard\n"
+            ),
+        );
     }
     pic::enable_timer_and_keyboard();
     crate::serial::write_str("[paradox] interrupts initialized\n");

@@ -220,7 +220,7 @@ Acceptance gate (debug and release, QEMU):
 
 #### PDX-008H — Address-space hardening + real-hardware checkpoint
 - **Owner:** Hark (assigned by the project owner/manager, 2026-12-04)
-- **Status:** QEMU PORTION APPROVED — address-space design and debug/release QEMU evidence reviewed. Real-hardware portion still REQUIRED before PDX-008H is fully complete.
+- **Status:** QEMU PORTION APPROVED — address-space design and debug/release QEMU evidence reviewed. Real-hardware portion still REQUIRED before PDX-008H is fully complete. HARDWARE TEST BUILD + CHECKLIST PREPARED (Hark, 2026-12-05): see `docs/hardware-checkpoint.md`; awaiting the physical run by the project owner, then manager review. No hardware result exists yet.
 - **Branch:** `agent/hark/pdx-008h-address-space-hardening`
 - **Base:** `dev/paradox-kernel-current` @ `1e47ed139c2fe9f9bc5fd478470429246101fcce` (PDX-008 integrated)
 
@@ -1334,3 +1334,46 @@ These are roadmap ideas, not claims about current functionality.
 **Make one real layer work before pretending the next five layers exist.**
 
 The project should grow from a booting kernel into an operating system through verified milestones, not screenshots and optimistic README checkboxes.
+
+---
+
+Milestone: PDX-008H — real-hardware checkpoint preparation (Hark, 2026-12-05)
+
+Scope: prepare the physical smoke test only. No hardware has been booted
+yet; nothing here is a hardware result. PDX-009 stays unmerged and gated.
+
+Implemented:
+- `kernel/src/diag.rs`: nine numbered boot checkpoints (`[ OK ] N/9`) on
+  the VGA screen and COM1 (`[paradox] checkpoint N/9: ...`): entry,
+  CPU tables/PIC/PIT/PS2, memory, heap, address space, scheduler, ring 3,
+  init, shell. Fatal exceptions and panics now paint a red fatal screen on
+  VGA rows 22-24 (vector, error, RIP, CR2 or panic message, last
+  checkpoint), so a machine without serial is still diagnosable.
+- `arch/x86_64/platform.rs`: CPUID hypervisor detection (QEMU TCG/KVM vs
+  bare metal vs other) and CPU brand string, shown on screen and console.
+- `power::shutdown` writes the QEMU PM1a ports only under QEMU/KVM. On other
+  platforms shutdown halts with "System halted. It is safe to turn the
+  power off." (no ACPI yet).
+- PS/2 init failure no longer panics: boot continues to the shell without
+  keyboard and reports `NO PS/2 KEYBOARD`, so the run records how far it got.
+- `docs/hardware-checkpoint.md`: images, USB writing on Linux Mint, firmware
+  settings (Secure Boot off, CSM/Legacy on, USB legacy support), expected
+  screens, 19 shell checks, failure table, hardware assumptions, results form.
+
+Tests:
+- `tools/test-shell.py` checks checkpoints 1-9 in order and the platform
+  line; new `--bare-metal` mode (QEMU `-cpu qemu64,hypervisor=off`): shutdown
+  must halt with the message and QEMU must see no power-off.
+- `tools/test-address-space.py --identity-fault` reads the VGA buffer and
+  checks the red fatal screen and checkpoint 5.
+- Full suite debug + release: fail=0 (fmt, build 0 warnings, clippy, user
+  fmt/clippy, PDX-002..008, shell shutdown/reboot/bare-metal, PDX-008H
+  address space 128M/2G/5G, all fault tests).
+- Release ISO also booted to checkpoint 9 in QEMU from an emulated USB
+  stick (usb-storage) and as a raw hard disk (hybrid MBR image).
+
+Next: project owner runs `docs/hardware-checkpoint.md` on one sacrificial
+BIOS/CSM-capable x86_64 machine and sends the results form + photos;
+manager reviews. Only after a pass: merge PDX-008H, then PDX-009; Codex
+gets PDX-010.
+

@@ -257,5 +257,19 @@ fn fatal_exception(frame: &InterruptFrame) -> ! {
         let _ = write!(serial::Serial, " cr2={address:#x}");
     }
     serial::write_str("\n[paradox] fatal exception: halted\n");
+    let address = fault_address.unwrap_or(0);
+    crate::diag::fatal_screen(
+        "FATAL CPU EXCEPTION - Paradox halted",
+        format_args!(
+            "{name} vec={} err={:#x} rip={:#x} cr2={address:#x}",
+            frame.vector,
+            if frame.error == u64::MAX {
+                0
+            } else {
+                frame.error
+            },
+            frame.rip
+        ),
+    );
     halt_forever()
 }

@@ -65,6 +65,10 @@ and attach a terminal to it, e.g. `-serial file:com1.log -serial stdio`
 
 ## Verify PDX-002 through PDX-008H
 
+Real-hardware checkpoint (PDX-008H): see `docs/hardware-checkpoint.md` for
+the test images, USB writing, firmware settings, expected screens and the
+results form. Not yet performed on hardware.
+
 Run the boot, interrupt, memory, heap, and separate failure-path checks against
 both profiles.
 
@@ -103,6 +107,7 @@ for profile in debug release; do
     tools/test-processes.py
     tools/test-shell.py                  # PDX-008 interactive session, then shutdown
     tools/test-shell.py --reboot         # PDX-008 short session, then reboot
+    tools/test-shell.py --bare-metal     # PDX-008H: no hypervisor bit, shutdown only halts
     tools/test-address-space.py          # PDX-008H, at 128 MiB, 2 GiB and 5 GiB
     tools/build-image.sh "$profile" --user-fault
     tools/test-processes.py --user-fault

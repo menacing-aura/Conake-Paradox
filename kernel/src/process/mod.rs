@@ -434,6 +434,9 @@ pub(crate) fn spawn(request: Spawn<'_>) -> Result<u64, i64> {
         "[paradox] spawn: {name} pid={id} parent={parent_id} pages={}",
         process.pages()
     ));
+    if name == "shell" && parent_id == INIT_PID && crate::diag::last_checkpoint() == 8 {
+        crate::diag::checkpoint(9, format_args!("pid {id}"));
+    }
     Ok(id)
 }
 

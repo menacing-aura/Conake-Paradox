@@ -69,6 +69,18 @@ def check_normal(monitor, serial, ram_mib):
     print(f"direct map below {direct_mib} MiB: {match[2]} x 2 MiB + {match[3]} x 4 KiB; image {match[4]}-{match[5]}")
 
 
+def vga_text(monitor, directory):
+    """Read the 80x25 VGA text buffer from guest physical memory."""
+    dump = Path(directory) / "vga.bin"
+    pdx003.command(monitor, "pmemsave", val=0xB8000, size=4000, filename=str(dump))
+    data = dump.read_bytes()
+    rows = []
+    for row in range(25):
+        cells = data[row * 160:(row + 1) * 160:2]
+        rows.append("".join(chr(b) if 32 <= b < 127 else " " for b in cells).rstrip())
+    return rows
+
+
 def check_fault(monitor, serial):
     position = expect(monitor, serial, 0, r"address space test: PASS\n")
     position = expect(monitor, serial, position, r"address space test: reading retired identity address 0x30000000\n")
@@ -78,6 +90,15 @@ def check_fault(monitor, serial):
     )
     expect(monitor, serial, position, r"fatal exception: halted\n")
     pdx003.wait_for_halt(monitor, interrupts_enabled=False)
+    # PDX-008H: the fatal screen must be readable without a serial port.
+    rows = vga_text(monitor, Path(serial).parent)
+    if not (rows[22].startswith("FATAL CPU EXCEPTION - Paradox halted")
+            and "page fault vec=14" in rows[23] and "cr2=0x30000000" in rows[23]
+            and rows[24].startswith("Last checkpoint 5/9 (kernel address space")):
+        raise RuntimeError("VGA fatal screen missing:\n" + "\n".join(rows[20:]))
+    if not any(row.startswith("[ OK ] 5/9 kernel address space") for row in rows):
+        raise RuntimeError("VGA checkpoint 5 missing")
+    print("VGA: " + " | ".join(rows[22:]))
 
 
 def run(iso, ram_mib, fault):

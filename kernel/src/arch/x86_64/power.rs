@@ -6,7 +6,12 @@
 use super::port::{inb, outb, outw};
 
 /// Power off, or return if no known mechanism worked (the caller halts).
+/// The emulated PM1a ports are only written under QEMU/KVM: on real
+/// hardware those I/O ports may belong to other devices (PDX-008H).
 pub fn shutdown() {
+    if super::platform::detect() != super::platform::Platform::Qemu {
+        return;
+    }
     // SAFETY: final shutdown path with interrupts disabled; these ports are
     // the emulated ACPI PM1a control registers on the reference machine.
     unsafe {
