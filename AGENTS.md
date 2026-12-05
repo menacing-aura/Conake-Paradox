@@ -103,7 +103,7 @@ Acceptance gate:
 
 #### PDX-004 — Physical + virtual memory managers
 - **Owner:** Hark
-- **Status:** READY — branch from `dev/paradox-kernel-current` @ `7d8a476251a59a2f8a3e2698e24ffd4a9316d5ef`
+- **Status:** READY — branch from `dev/paradox-kernel-current` @ `53b9e318cef35a31880675254dc72df824fc1248`
 - **Planned branch:** `agent/hark/pdx-004-memory`
 
 Goal:
@@ -627,7 +627,7 @@ Do not weaken memory safety or privilege boundaries merely to make a demo easier
 Default branch: `main`
 
 `dev/paradox-kernel-current` carries the original PDX-002 and PDX-003 commits.
-Manager approval is complete. Use commit `7d8a476251a59a2f8a3e2698e24ffd4a9316d5ef`
+Manager approval is complete. Use commit `53b9e318cef35a31880675254dc72df824fc1248`
 as the approved development base for PDX-004 and later kernel milestone branches
 until a newer integration base is approved. Keep the Hark and Codex milestone
 branches as historical references.
