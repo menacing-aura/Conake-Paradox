@@ -9,7 +9,7 @@
 #![no_std]
 
 /// Value returned by `VERSION`.
-pub const ABI_VERSION: u64 = 2;
+pub const ABI_VERSION: u64 = 3;
 
 pub mod nr {
     pub const VERSION: u64 = 0;
@@ -241,6 +241,19 @@ pub struct MemInfo {
     pub process_pages: u64,
     pub caller_pages: u64,
     pub caller_heap_bytes: u64,
+    // ABI v3 (PDX-008M): physical-memory totals. Sizes only, no addresses
+    // beyond the highest managed MiB.
+    /// RAM the firmware reported as usable.
+    pub discovered_ram_bytes: u64,
+    /// RAM the frame allocator manages (allocatable frames x 4 KiB).
+    pub managed_bytes: u64,
+    pub dma_free_frames: u64,
+    pub dma32_free_frames: u64,
+    pub normal_free_frames: u64,
+    /// End of the highest managed frame, in MiB.
+    pub highest_managed_mib: u64,
+    /// CPU physical-address width (MAXPHYADDR).
+    pub phys_bits: u64,
 }
 
 /// Trim a fixed NUL-padded name field.

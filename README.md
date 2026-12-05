@@ -4,7 +4,7 @@ Conake Paradox OS is a private, experimental operating system built from scratch
 
 It is **not a Linux distribution**. The project starts with an independent x86_64 kernel and will grow into its own userspace, graphics stack, package format, app platform, and Paradox Shell.
 
-## Current milestone — PDX-008
+## Current milestone — PDX-008M (memory + CPU platform modernization)
 
 - [x] Freestanding Rust kernel source
 - [x] VGA text output primitive
@@ -23,6 +23,8 @@ It is **not a Linux distribution**. The project starts with an independent x86_6
 - [x] PID 1 `paradox-init`, `libparadox` runtime, embedded program registry (PXI1 images)
 - [x] Console/TTY (VGA terminal + COM2 mirror), blocking keyboard READ, interactive Paradox Shell
 - [x] Spawn/wait/exit status, process table and cleanup, user heap (BRK), wait queues, handles, pipes, limits, crash reports, shutdown/reboot through init — tested in QEMU (see [userspace](docs/userspace.md))
+- [x] Higher-half kernel at 0xffffffff80000000, kernel lower half empty (PDX-008HH, QEMU-verified)
+- [x] CPUID MAXPHYADDR/capabilities, per-segment bitmap frame allocator managing RAM above 4 GiB, DMA/DMA32/Normal zones, contiguous aligned allocation, 1 GiB/2 MiB/4 KiB direct map, PAT memory types (WB/WT/UC/WC), MMIO mapping API, page-table reclamation, firmware-map torture tests — tested in QEMU up to 16 GiB (PDX-008M, see docs/memory.md); not yet run on hardware
 - [ ] Graphical compositor
 - [ ] Paradox Hub app store
 
@@ -63,7 +65,12 @@ the shell there (type `help`). For a headless shell, add a second serial port
 and attach a terminal to it, e.g. `-serial file:com1.log -serial stdio`
 (keyboard input still comes from the VGA window or QMP; COM2 is output only).
 
-## Verify PDX-002 through PDX-008H
+## Verify PDX-002 through PDX-008M
+
+PDX-008M memory checks (CPUID, PAT, zones, >4 GiB RAM, contiguous, MMIO,
+page-table reclamation, audit, torture): `tools/test-memory-modern.py`
+(defaults 128 MiB, 5 GiB, 5 GiB with 36-bit MAXPHYADDR, 8 GiB with 1 GiB pages; add
+`--memory 16384:qemu64,+pdpe1gb` etc.).
 
 Real-hardware checkpoint (PDX-008H): see `docs/hardware-checkpoint.md` for
 the test images, USB writing, firmware settings, expected screens and the

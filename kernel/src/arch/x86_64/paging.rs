@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::memory;
 use crate::memory::frame::PhysFrame;
 use crate::memory::vm::{
-    MapError, MapMode, PageFlags, PageSize, Translation, UnmapError, PAGE_SIZE,
+    MapError, MapMode, MemoryType, PageFlags, PageSize, Translation, UnmapError, PAGE_SIZE,
 };
 
 const PRESENT: u64 = 1 << 0;
@@ -23,9 +23,39 @@ const WRITE_THROUGH: u64 = 1 << 3;
 const NO_CACHE: u64 = 1 << 4;
 const HUGE: u64 = 1 << 7;
 const GLOBAL: u64 = 1 << 8;
+/// PAT index bit in a 4 KiB leaf (bit 7, where large leaves keep PS).
+const PAT_4K: u64 = 1 << 7;
+/// PAT index bit in a 2 MiB / 1 GiB leaf.
+const PAT_LARGE: u64 = 1 << 12;
 const NO_EXECUTE: u64 = 1 << 63;
-const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const ENTRIES: usize = 512;
+
+/// PDX-008M: entry address mask for the detected MAXPHYADDR. Starts at the
+/// architectural 52-bit maximum for the bootstrap tables and is narrowed by
+/// `init` from CPUID 0x80000008.
+static ADDRESS_MASK: AtomicU64 = AtomicU64::new(0x000f_ffff_ffff_f000);
+
+fn address_mask() -> u64 {
+    ADDRESS_MASK.load(Ordering::Relaxed)
+}
+
+/// PDX-008M PAT layout (IA32_PAT, MSR 0x277). Entries 0-3 keep the
+/// power-on defaults, so every PAT=0 encoding means what it meant before
+/// PAT was programmed; entry 5 becomes write-combining.
+///
+/// | index (PAT,PCD,PWT) | type | used for |
+/// |---|---|---|
+/// | 0 (0,0,0) | WB  | RAM, kernel image, direct map |
+/// | 1 (0,0,1) | WT  | `MemoryType::WriteThrough` |
+/// | 2 (0,1,0) | UC- | unused |
+/// | 3 (0,1,1) | UC  | `MemoryType::Uncached` (MMIO, VGA) |
+/// | 4 (1,0,0) | WB  | unused |
+/// | 5 (1,0,1) | WC  | `MemoryType::WriteCombining` |
+/// | 6 (1,1,0) | UC- | unused |
+/// | 7 (1,1,1) | UC  | unused |
+pub const PAT_VALUE: u64 = 0x0007_0106_0007_0406;
+const PAT_MSR: u32 = 0x277;
+static PAT_ENABLED: AtomicBool = AtomicBool::new(false);
 
 const EFER_MSR: u32 = 0xc000_0080;
 const EFER_NXE: u64 = 1 << 11;
@@ -38,6 +68,7 @@ static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 pub struct PagingFeatures {
     pub no_execute: bool,
     pub write_protect: bool,
+    pub pat: bool,
 }
 
 /// Enable EFER.NXE (when the CPU supports NX) and CR0.WP so that read-only
@@ -46,10 +77,10 @@ pub struct PagingFeatures {
 /// # Safety
 /// Bootstrap CPU, during early init. The bootstrap map sets no NX bits and
 /// maps everything writable, so enabling both is behavior-preserving.
-pub unsafe fn init() -> PagingFeatures {
+pub unsafe fn init(caps: super::cpu::CpuCaps) -> PagingFeatures {
     KERNEL_ROOT.store(active_root(), Ordering::Relaxed);
-    let (_, _, _, edx) = super::cpuid(0x8000_0001);
-    let no_execute = edx & (1 << 20) != 0;
+    ADDRESS_MASK.store(caps.entry_address_mask(), Ordering::Relaxed);
+    let no_execute = caps.nx;
     unsafe {
         if no_execute {
             let efer = rdmsr(EFER_MSR);
@@ -60,9 +91,76 @@ pub unsafe fn init() -> PagingFeatures {
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
         asm!("mov cr0, {}", in(reg) cr0 | CR0_WP, options(nostack, preserves_flags));
     }
+    // PDX-008M: program PAT. Only entries 4-7 change, and nothing maps with
+    // PAT=1 yet, so no live translation changes type; caches and TLBs are
+    // flushed around the write as the SDM recommends.
+    let pat = caps.pat;
+    if pat {
+        unsafe {
+            asm!("wbinvd", options(nostack, preserves_flags));
+            wrmsr(PAT_MSR, PAT_VALUE);
+            asm!("wbinvd", options(nostack, preserves_flags));
+        }
+        switch_root(active_root());
+        PAT_ENABLED.store(true, Ordering::Relaxed);
+    }
     PagingFeatures {
         no_execute,
         write_protect: true,
+        pat,
+    }
+}
+
+/// Current IA32_PAT value (0 when the CPU has no PAT).
+pub fn pat_msr() -> u64 {
+    if PAT_ENABLED.load(Ordering::Relaxed) {
+        // SAFETY: PAT exists (checked at init); reading it has no effect.
+        unsafe { rdmsr(PAT_MSR) }
+    } else {
+        0
+    }
+}
+
+/// Cache-control bits for `kind` in a leaf of `size`.
+fn type_bits(kind: MemoryType, size: PageSize) -> Result<u64, MapError> {
+    let pat = if size == PageSize::Size4K {
+        PAT_4K
+    } else {
+        PAT_LARGE
+    };
+    Ok(match kind {
+        MemoryType::WriteBack => 0,
+        MemoryType::WriteThrough => WRITE_THROUGH,
+        MemoryType::Uncached => NO_CACHE | WRITE_THROUGH,
+        MemoryType::WriteCombining => {
+            if !PAT_ENABLED.load(Ordering::Relaxed) {
+                return Err(MapError::MemoryTypeUnsupported);
+            }
+            pat | WRITE_THROUGH
+        }
+    })
+}
+
+/// Memory type of a leaf entry of `size`, decoded through [`PAT_VALUE`].
+fn decode_type(entry: u64, size: PageSize) -> MemoryType {
+    let pat = if size == PageSize::Size4K {
+        PAT_4K
+    } else {
+        PAT_LARGE
+    };
+    let index = (u64::from(entry & pat != 0) << 2)
+        | (u64::from(entry & NO_CACHE != 0) << 1)
+        | u64::from(entry & WRITE_THROUGH != 0);
+    let value = if PAT_ENABLED.load(Ordering::Relaxed) {
+        PAT_VALUE
+    } else {
+        0x0007_0406_0007_0406 // power-on default
+    };
+    match (value >> (index * 8)) & 0xff {
+        0x06 => MemoryType::WriteBack,
+        0x04 => MemoryType::WriteThrough,
+        0x01 => MemoryType::WriteCombining,
+        _ => MemoryType::Uncached, // UC (0x00) and UC- (0x07)
     }
 }
 
@@ -90,7 +188,7 @@ fn active_root() -> u64 {
     let cr3: u64;
     // SAFETY: reading CR3 has no side effects.
     unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
-    cr3 & ADDRESS_MASK
+    cr3 & address_mask()
 }
 
 /// PDX-008H: a zeroed page-table frame for building the kernel root.
@@ -135,23 +233,73 @@ pub(crate) unsafe fn map_2m_into(
     phys: u64,
     flags: PageFlags,
 ) -> Result<(), MapError> {
-    const SIZE: u64 = 2 << 20;
-    if !virt.is_multiple_of(SIZE) || !phys.is_multiple_of(SIZE) {
+    unsafe { map_large_into(root, virt, phys, flags, PageSize::Size2M) }
+}
+
+/// PDX-008M: install a 1 GiB leaf in an unpublished root (direct map).
+/// Fails with `HugePageConflict` when the CPU has no 1 GiB pages.
+///
+/// # Safety
+/// As for [`map_4k_into`]; `virt` and `phys` are 1 GiB aligned.
+pub(crate) unsafe fn map_1g_into(
+    root: u64,
+    virt: u64,
+    phys: u64,
+    flags: PageFlags,
+) -> Result<(), MapError> {
+    if !super::cpu::caps().page_1g {
+        return Err(MapError::HugePageConflict);
+    }
+    unsafe { map_large_into(root, virt, phys, flags, PageSize::Size1G) }
+}
+
+unsafe fn map_large_into(
+    root: u64,
+    virt: u64,
+    phys: u64,
+    flags: PageFlags,
+    size: PageSize,
+) -> Result<(), MapError> {
+    if !virt.is_multiple_of(size.bytes()) || !phys.is_multiple_of(size.bytes()) {
         return Err(MapError::Misaligned);
     }
-    let bits = leaf_bits(flags)? | HUGE;
+    check_phys(phys + size.bytes() - 1)?;
+    let bits = leaf_bits(flags, size)? | HUGE;
     let [i4, i3, i2, _] = indices(virt);
     let mut allocate = memory::allocate_page_table_frame;
     unsafe {
         let p3 = next_table(table(root).add(i4), false, &mut allocate)?;
-        let p2 = next_table(table(p3).add(i3), false, &mut allocate)?;
-        let entry = table(p2).add(i2);
+        let entry = if size == PageSize::Size1G {
+            table(p3).add(i3)
+        } else {
+            let p2 = next_table(table(p3).add(i3), false, &mut allocate)?;
+            table(p2).add(i2)
+        };
         if entry.read_volatile() & PRESENT != 0 {
             return Err(MapError::AlreadyMapped);
         }
         entry.write_volatile(phys | bits);
     }
     Ok(())
+}
+
+/// Reject physical addresses beyond the detected MAXPHYADDR.
+fn check_phys(last_byte: u64) -> Result<(), MapError> {
+    if last_byte & !(address_mask() | 0xfff) != 0 {
+        return Err(MapError::PhysicalOutOfRange);
+    }
+    Ok(())
+}
+
+/// PDX-008M: make sure P4 slot `index` of an unpublished root has a (possibly
+/// empty) P3, so mappings created there later are visible to every process
+/// root that copies the kernel half.
+///
+/// # Safety
+/// `root` is not active and has no other writers.
+pub(crate) unsafe fn reserve_p4_slot(root: u64, index: usize) -> Result<(), MapError> {
+    let mut allocate = memory::allocate_page_table_frame;
+    unsafe { next_table(table(root).add(index), false, &mut allocate) }.map(|_| ())
 }
 
 /// Raw P4 entry `index` of `root`.
@@ -188,7 +336,7 @@ pub(crate) fn audit_p4_slot(root: u64, index: usize) -> (usize, usize, usize) {
         return (0, 0, 0);
     }
     user += usize::from(entry & USER != 0);
-    let p3 = entry & ADDRESS_MASK;
+    let p3 = entry & address_mask();
     for i3 in 0..ENTRIES {
         // SAFETY: valid tables reached through the physical window.
         let e3 = unsafe { table(p3).add(i3).read_volatile() };
@@ -201,7 +349,7 @@ pub(crate) fn audit_p4_slot(root: u64, index: usize) -> (usize, usize, usize) {
             continue;
         }
         for i2 in 0..ENTRIES {
-            let e2 = unsafe { table(e3 & ADDRESS_MASK).add(i2).read_volatile() };
+            let e2 = unsafe { table(e3 & address_mask()).add(i2).read_volatile() };
             if e2 & PRESENT == 0 {
                 continue;
             }
@@ -211,7 +359,7 @@ pub(crate) fn audit_p4_slot(root: u64, index: usize) -> (usize, usize, usize) {
                 continue;
             }
             for i1 in 0..ENTRIES {
-                let e1 = unsafe { table(e2 & ADDRESS_MASK).add(i1).read_volatile() };
+                let e1 = unsafe { table(e2 & address_mask()).add(i1).read_volatile() };
                 if e1 & PRESENT != 0 {
                     small += 1;
                     user += usize::from(e1 & USER != 0);
@@ -267,8 +415,8 @@ fn indices(virt: u64) -> [usize; 4] {
     ]
 }
 
-fn decode(flags_and: u64, nx_any: bool) -> PageFlags {
-    let mut flags = PageFlags::READ_ONLY;
+fn decode(flags_and: u64, nx_any: bool, kind: MemoryType) -> PageFlags {
+    let mut flags = PageFlags::READ_ONLY.with_type(kind);
     if flags_and & WRITABLE != 0 {
         flags = flags | PageFlags::WRITABLE;
     }
@@ -307,28 +455,25 @@ fn translate_from(root: u64, virt: u64) -> Translation {
         };
         if let Some(size) = size {
             let offset = virt & (size.bytes() - 1);
-            let base = entry & ADDRESS_MASK & !(size.bytes() - 1);
+            let base = entry & address_mask() & !(size.bytes() - 1);
             return Translation::Mapped {
                 phys: base + offset,
                 size,
-                flags: decode(and_bits, nx_any),
+                flags: decode(and_bits, nx_any, decode_type(entry, size)),
             };
         }
-        table_phys = entry & ADDRESS_MASK;
+        table_phys = entry & address_mask();
     }
     Translation::NotMapped
 }
 
-fn leaf_bits(flags: PageFlags) -> Result<u64, MapError> {
-    let mut bits = PRESENT;
+fn leaf_bits(flags: PageFlags, size: PageSize) -> Result<u64, MapError> {
+    let mut bits = PRESENT | type_bits(flags.memory_type(), size)?;
     if flags.contains(PageFlags::WRITABLE) {
         bits |= WRITABLE;
     }
     if flags.contains(PageFlags::USER) {
         bits |= USER;
-    }
-    if flags.contains(PageFlags::NO_CACHE) {
-        bits |= NO_CACHE | WRITE_THROUGH;
     }
     if flags.contains(PageFlags::GLOBAL) {
         bits |= GLOBAL;
@@ -358,7 +503,7 @@ unsafe fn next_table(
         if user && entry & USER == 0 {
             unsafe { entry_pointer.write_volatile(entry | USER) };
         }
-        return Ok(entry & ADDRESS_MASK);
+        return Ok(entry & address_mask());
     }
     let frame = allocate_table().ok_or(MapError::OutOfFrames)?;
     let new_table = table(frame.start());
@@ -408,7 +553,8 @@ unsafe fn map_in(
     mode: MapMode,
     mut allocate_table: impl FnMut() -> Option<PhysFrame>,
 ) -> Result<(), MapError> {
-    let bits = leaf_bits(flags)?;
+    check_phys(frame.start() + PAGE_SIZE - 1)?;
+    let bits = leaf_bits(flags, PageSize::Size4K)?;
     let user = flags.contains(PageFlags::USER);
     let [i4, i3, i2, i1] = indices(virt);
 
@@ -599,26 +745,71 @@ impl Drop for UserAddressSpace {
 /// Caller holds the page-table lock and has rejected protected ranges.
 pub unsafe fn unmap_4k(virt: u64) -> Result<PhysFrame, UnmapError> {
     let [i4, i3, i2, i1] = indices(virt);
-    let mut table_phys = active_root();
+    // Table physical addresses along the walk: P4, P3, P2, P1.
+    let mut tables = [active_root(), 0, 0, 0];
     for (level, index) in [i4, i3, i2].into_iter().enumerate() {
-        let entry = unsafe { table(table_phys).add(index).read_volatile() };
+        let entry = unsafe { table(tables[level]).add(index).read_volatile() };
         if entry & PRESENT == 0 {
             return Err(UnmapError::NotMapped);
         }
         if level > 0 && entry & HUGE != 0 {
             return Err(UnmapError::HugePageConflict);
         }
-        table_phys = entry & ADDRESS_MASK;
+        tables[level + 1] = entry & address_mask();
     }
-    let leaf = unsafe { table(table_phys).add(i1) };
+    let leaf = unsafe { table(tables[3]).add(i1) };
     let entry = unsafe { leaf.read_volatile() };
     if entry & PRESENT == 0 {
         return Err(UnmapError::NotMapped);
     }
     unsafe { leaf.write_volatile(0) };
     invalidate(virt);
-    // Intermediate tables are kept; reclaiming empty ones is future work.
-    PhysFrame::from_start(entry & ADDRESS_MASK).ok_or(UnmapError::NotMapped)
+    // PDX-008M: reclaim emptied intermediate tables, kernel half only.
+    // P1 and P2 tables in the upper half are kernel-owned (allocated by
+    // map/kspace, reached through shared P3s, never owned by a process).
+    // P3 tables are never freed: every process root copies the P4 entries
+    // that point at them. Lower-half tables belong to a process address
+    // space, which frees them itself.
+    if i4 >= ENTRIES / 2 {
+        unsafe { reclaim_empty(&tables, [i2, i3], virt) };
+    }
+    PhysFrame::from_start(entry & address_mask()).ok_or(UnmapError::NotMapped)
+}
+
+static TABLES_RECLAIMED: AtomicU64 = AtomicU64::new(0);
+
+/// Intermediate page tables returned by [`unmap_4k`] so far.
+pub fn tables_reclaimed() -> u64 {
+    TABLES_RECLAIMED.load(Ordering::Relaxed)
+}
+
+fn table_is_empty(phys: u64) -> bool {
+    // SAFETY: a valid table reached through the physical window.
+    (0..ENTRIES).all(|index| unsafe { table(phys).add(index).read_volatile() } & PRESENT == 0)
+}
+
+/// Free the P1 (and then the P2) of a just-unmapped kernel address when it
+/// has no present entry left. `parents` are the entry indices in P2 and P3.
+///
+/// # Safety
+/// Page-table lock held; `tables` is the walk of `virt` in the active root.
+unsafe fn reclaim_empty(tables: &[u64; 4], parents: [usize; 2], virt: u64) {
+    // tables[3] = P1 (entry parents[0] of tables[2] = P2),
+    // tables[2] = P2 (entry parents[1] of tables[1] = P3).
+    for (child, (parent, index)) in [
+        (tables[3], (tables[2], parents[0])),
+        (tables[2], (tables[1], parents[1])),
+    ] {
+        if !table_is_empty(child) {
+            return;
+        }
+        unsafe { table(parent).add(index).write_volatile(0) };
+        // INVLPG also drops paging-structure-cache entries for `virt`.
+        invalidate(virt);
+        let frame = PhysFrame::from_start(child).expect("aligned table");
+        memory::free_frame(frame).expect("freeing a reclaimed page table");
+        TABLES_RECLAIMED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Raw leaf entry bits for diagnostics/tests (None if no 4 KiB leaf).
@@ -630,7 +821,7 @@ pub fn leaf_entry(virt: u64) -> Option<u64> {
         if entry & PRESENT == 0 || (level > 0 && entry & HUGE != 0) {
             return None;
         }
-        table_phys = entry & ADDRESS_MASK;
+        table_phys = entry & address_mask();
     }
     let entry = unsafe { table(table_phys).add(i1).read_volatile() };
     (entry & PRESENT != 0).then_some(entry)
@@ -639,3 +830,131 @@ pub fn leaf_entry(virt: u64) -> Option<u64> {
 pub const ENTRY_WRITABLE: u64 = WRITABLE;
 pub const ENTRY_USER: u64 = USER;
 pub const ENTRY_NO_EXECUTE: u64 = NO_EXECUTE;
+
+/// PDX-008M: one present leaf found by [`for_each_leaf`].
+#[derive(Clone, Copy, Debug)]
+pub struct Leaf {
+    pub virt: u64,
+    pub phys: u64,
+    pub size: PageSize,
+    /// Effective permissions (W and U ANDed, NX ORed) and memory type.
+    pub flags: PageFlags,
+}
+
+fn sign_extend(virt: u64) -> u64 {
+    if virt & (1 << 47) != 0 {
+        virt | 0xffff_0000_0000_0000
+    } else {
+        virt
+    }
+}
+
+/// Visit every present leaf under P4 slots `slots` of `root`.
+pub fn for_each_leaf(root: u64, slots: core::ops::Range<usize>, mut visit: impl FnMut(Leaf)) {
+    let nx = NX_ENABLED.load(Ordering::Relaxed);
+    let mask = address_mask();
+    let read = |phys: u64, index: usize| -> u64 {
+        // SAFETY: valid tables reached through the physical window.
+        unsafe { table(phys).add(index).read_volatile() }
+    };
+    for i4 in slots {
+        let e4 = read(root, i4);
+        if e4 & PRESENT == 0 {
+            continue;
+        }
+        for i3 in 0..ENTRIES {
+            let e3 = read(e4 & mask, i3);
+            if e3 & PRESENT == 0 {
+                continue;
+            }
+            let v3 = sign_extend(((i4 as u64) << 39) | ((i3 as u64) << 30));
+            let and3 = e4 & e3;
+            let nx3 = nx && (e4 | e3) & NO_EXECUTE != 0;
+            if e3 & HUGE != 0 {
+                visit(Leaf {
+                    virt: v3,
+                    phys: e3 & mask & !((1 << 30) - 1),
+                    size: PageSize::Size1G,
+                    flags: decode(and3, nx3, decode_type(e3, PageSize::Size1G)),
+                });
+                continue;
+            }
+            for i2 in 0..ENTRIES {
+                let e2 = read(e3 & mask, i2);
+                if e2 & PRESENT == 0 {
+                    continue;
+                }
+                let v2 = v3 | ((i2 as u64) << 21);
+                let and2 = and3 & e2;
+                let nx2 = nx3 || (nx && e2 & NO_EXECUTE != 0);
+                if e2 & HUGE != 0 {
+                    visit(Leaf {
+                        virt: v2,
+                        phys: e2 & mask & !((2 << 20) - 1),
+                        size: PageSize::Size2M,
+                        flags: decode(and2, nx2, decode_type(e2, PageSize::Size2M)),
+                    });
+                    continue;
+                }
+                for i1 in 0..ENTRIES {
+                    let e1 = read(e2 & mask, i1);
+                    if e1 & PRESENT == 0 {
+                        continue;
+                    }
+                    visit(Leaf {
+                        virt: v2 | ((i1 as u64) << 12),
+                        phys: e1 & mask,
+                        size: PageSize::Size4K,
+                        flags: decode(
+                            and2 & e1,
+                            nx2 || (nx && e1 & NO_EXECUTE != 0),
+                            decode_type(e1, PageSize::Size4K),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Count the intermediate tables (P3/P2/P1) under `slots` of `root`.
+pub fn count_tables(root: u64, slots: core::ops::Range<usize>) -> usize {
+    let mask = address_mask();
+    let read = |phys: u64, index: usize| -> u64 {
+        // SAFETY: valid tables reached through the physical window.
+        unsafe { table(phys).add(index).read_volatile() }
+    };
+    let mut count = 0;
+    for i4 in slots {
+        let e4 = read(root, i4);
+        if e4 & PRESENT == 0 {
+            continue;
+        }
+        count += 1;
+        for i3 in 0..ENTRIES {
+            let e3 = read(e4 & mask, i3);
+            if e3 & PRESENT == 0 || e3 & HUGE != 0 {
+                continue;
+            }
+            count += 1;
+            for i2 in 0..ENTRIES {
+                let e2 = read(e3 & mask, i2);
+                if e2 & PRESENT != 0 && e2 & HUGE == 0 {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Raw cache-control bits a leaf of `size` would get for `kind`
+/// (PDX-008M self-test of the PAT encoding).
+pub fn encode_type_for_test(kind: MemoryType, size: PageSize) -> Result<u64, MapError> {
+    type_bits(kind, size)
+}
+
+/// Decode raw cache-control bits back to a memory type (self-test).
+pub fn decode_type_for_test(bits: u64, size: PageSize) -> MemoryType {
+    decode_type(bits, size)
+}

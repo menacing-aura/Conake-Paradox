@@ -19,10 +19,15 @@ use crate::arch::x86_64 as arch;
 use crate::boot::multiboot2::{self, BootInfoError};
 use crate::serial::{self, Serial};
 use crate::sync::IrqLock;
-use frame::{FrameAllocator, FrameStats, PhysFrame, FRAME_SIZE};
+use frame::{
+    ContiguousError, FrameAllocator, FrameStats, Metadata, PhysFrame, PhysRange, Zone, FRAME_SIZE,
+};
 use map::{MapError, MemoryMap, RegionKind, RegionList};
 
 pub mod kspace;
+pub mod mmio;
+pub mod modern;
+pub mod torture;
 
 /// Physical-memory window: how the kernel reaches physical address P.
 ///
@@ -71,9 +76,46 @@ pub fn boot_info_range() -> (u64, u64) {
 /// Firmware-only map, kept for accounting and diagnostics.
 static FIRMWARE_MAP: IrqLock<MemoryMap> = IrqLock::new(MemoryMap::EMPTY);
 
-/// Allocate one 4 KiB physical frame from usable RAM.
+/// Allocate one 4 KiB physical frame from usable RAM. Prefers Normal (above
+/// 4 GiB), then DMA32, then DMA, and always returns a frame reachable
+/// through the current physical window (before the PDX-008H switch that is
+/// the low 1 GiB).
 pub fn allocate_frame() -> Option<PhysFrame> {
-    FRAMES.lock().allocate()
+    FRAMES.lock().allocate_within(phys_window().1)
+}
+
+/// Lowest free frame ending at or below `limit` (e.g. a DMA32 buffer).
+pub fn allocate_below(limit: u64) -> Option<PhysFrame> {
+    FRAMES.lock().allocate_below(limit.min(phys_window().1))
+}
+
+/// Lowest free frame of `zone`.
+pub fn allocate_from_zone(zone: Zone) -> Option<PhysFrame> {
+    let mut frames = FRAMES.lock();
+    let frame = frames.allocate_from_zone(zone)?;
+    if frame.end() > phys_window().1 {
+        // Not reachable yet (early boot); give it back.
+        let _ = frames.free(frame);
+        return None;
+    }
+    Some(frame)
+}
+
+/// `count` contiguous frames, `alignment`-aligned, ending at or below
+/// `max_phys`; all or nothing. Kernel-only (never reachable from ring 3).
+pub fn allocate_contiguous(
+    count: u64,
+    alignment: u64,
+    max_phys: u64,
+) -> Result<PhysRange, ContiguousError> {
+    FRAMES
+        .lock()
+        .allocate_contiguous(count, alignment, max_phys.min(phys_window().1))
+}
+
+/// Return a range from [`allocate_contiguous`] (validated first; all or nothing).
+pub fn free_contiguous(range: PhysRange) -> Result<(), frame::FreeError> {
+    FRAMES.lock().free_contiguous(range)
 }
 
 /// Return a frame obtained from [`allocate_frame`].
@@ -83,10 +125,31 @@ pub fn free_frame(frame: PhysFrame) -> Result<(), frame::FreeError> {
 
 /// Frame for a page table: must be reachable through the physical window.
 pub fn allocate_page_table_frame() -> Option<PhysFrame> {
-    FRAMES.lock().allocate_below(phys_window().1)
+    allocate_frame()
+}
+
+/// True when any byte of `[phys, phys + len)` is RAM the direct map covers
+/// write-back (PDX-008M cache-alias rule; overflow counts as RAM).
+pub fn is_ram(phys: u64, len: u64) -> bool {
+    match phys.checked_add(len) {
+        Some(end) => FRAMES.lock().map().overlaps_ram(phys, end),
+        None => true,
+    }
+}
+
+/// PDX-008M: highest physical address the direct map can cover
+/// (min of MAXPHYADDR and the 512 GiB P4-slot capacity).
+pub fn direct_map_capacity() -> u64 {
+    arch::cpu::caps().phys_limit().min(kspace::DIRECT_MAP_MAX)
 }
 
 static USABLE_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FIRMWARE_USABLE: AtomicU64 = AtomicU64::new(0);
+
+/// RAM the firmware reported as usable (bytes), for MEMINFO.
+pub fn firmware_usable_bytes() -> u64 {
+    FIRMWARE_USABLE.load(Ordering::Relaxed)
+}
 
 /// Usable RAM reported at boot (bytes), for SYSINFO/MEMINFO.
 pub fn usable_bytes() -> u64 {
@@ -103,6 +166,20 @@ pub fn frame_stats() -> FrameStats {
 pub enum InitError {
     Boot(BootInfoError),
     Map(MapError),
+    Cpu(arch::cpu::CpuCapsError),
+    Frames(frame::InitError),
+}
+
+impl From<arch::cpu::CpuCapsError> for InitError {
+    fn from(error: arch::cpu::CpuCapsError) -> Self {
+        Self::Cpu(error)
+    }
+}
+
+impl From<frame::InitError> for InitError {
+    fn from(error: frame::InitError) -> Self {
+        Self::Frames(error)
+    }
 }
 
 impl From<BootInfoError> for InitError {
@@ -138,6 +215,23 @@ const MAX_PRINTED_REGIONS: usize = 24;
 /// Parse the Multiboot2 handoff, build the Paradox memory map, initialize the
 /// frame allocator and paging features. Call once, after the IDT is loaded.
 pub fn init(magic: u32, info: u32) -> Result<MemorySummary, InitError> {
+    let caps = arch::cpu::detect()?;
+    let _ = writeln!(
+        Serial,
+        "[paradox] cpu: MAXPHYADDR={} bits ({}), linear={} bits, nx={} 1g-pages={} pat={} pge={} la57={} (4-level paging kept)",
+        caps.phys_bits,
+        if caps.phys_bits_reported {
+            "cpuid 0x80000008"
+        } else {
+            "default, no 0x80000008"
+        },
+        caps.linear_bits,
+        caps.nx,
+        caps.page_1g,
+        caps.pat,
+        caps.pge,
+        caps.la57
+    );
     let boot = multiboot2::parse(magic, u64::from(info), |phys, len| {
         phys_to_virt(phys, len).map(|pointer| pointer.cast_const())
     })?;
@@ -185,7 +279,13 @@ pub fn init(magic: u32, info: u32) -> Result<MemorySummary, InitError> {
     }
     let usable = {
         let mut frames = FRAMES.lock();
-        frames.init(&inputs);
+        frames.init(
+            &mut inputs,
+            direct_map_capacity(),
+            Metadata::Carve {
+                window_limit: vm::BOOTSTRAP_IDENTITY_END,
+            },
+        )?;
         let map = frames.map();
         serial::write_str("[paradox] memory: map\n");
         for region in map.regions().iter().take(MAX_PRINTED_REGIONS) {
@@ -202,7 +302,7 @@ pub fn init(magic: u32, info: u32) -> Result<MemorySummary, InitError> {
     };
 
     // SAFETY: once, bootstrap CPU, before any vm mapping is created.
-    let features = unsafe { arch::paging::init() };
+    let features = unsafe { arch::paging::init(caps) };
 
     let summary = MemorySummary {
         discovered,
@@ -223,19 +323,50 @@ pub fn init(magic: u32, info: u32) -> Result<MemorySummary, InitError> {
     );
     let _ = writeln!(
         Serial,
-        "[paradox] memory: allocatable frames={} ({} KiB) untracked-above-4GiB={} KiB",
+        "[paradox] memory: allocatable frames={} ({} KiB) unmanaged-usable={} KiB",
         stats.allocatable,
         stats.allocatable as u64 * FRAME_SIZE / 1024,
-        stats.untracked_usable_bytes / 1024
+        stats.unmanaged_usable_bytes / 1024
+    );
+    if stats.unmanaged_usable_bytes > 0 {
+        let _ = writeln!(
+            Serial,
+            "[paradox] memory: WARNING: {} MiB of usable RAM lies above the managed limit {:#x} (min of MAXPHYADDR and direct-map capacity) and is not used",
+            stats.unmanaged_usable_bytes >> 20,
+            stats.managed_limit
+        );
+    }
+    let _ = writeln!(
+        Serial,
+        "[paradox] memory: allocator: per-segment bitmaps, {} segments, metadata {} KiB ({} words) at {:#x} (reserved as frame-bitmap), managed limit {:#x}, highest managed frame end {:#x}",
+        stats.segments,
+        (stats.metadata.1 - stats.metadata.0) / 1024,
+        FRAMES.lock().bitmap_words(),
+        stats.metadata.0,
+        stats.managed_limit,
+        stats.highest_managed
     );
     let _ = writeln!(
         Serial,
-        "[paradox] memory: paging cr3={:#x} nx={} wp={}",
+        "[paradox] memory: zones: {} {} KiB, {} {} KiB, {} {} KiB",
+        Zone::Dma.name(),
+        stats.zone_total[Zone::Dma as usize] as u64 * 4,
+        Zone::Dma32.name(),
+        stats.zone_total[Zone::Dma32 as usize] as u64 * 4,
+        Zone::Normal.name(),
+        stats.zone_total[Zone::Normal as usize] as u64 * 4
+    );
+    let _ = writeln!(
+        Serial,
+        "[paradox] memory: paging cr3={:#x} nx={} wp={} pat={} ({:#018x})",
         arch::paging::active_root_phys(),
         features.no_execute,
-        features.write_protect
+        features.write_protect,
+        features.pat,
+        arch::paging::pat_msr()
     );
     USABLE_BYTES.store(summary.usable, core::sync::atomic::Ordering::Relaxed);
+    FIRMWARE_USABLE.store(summary.firmware_usable, Ordering::Relaxed);
     Ok(summary)
 }
 

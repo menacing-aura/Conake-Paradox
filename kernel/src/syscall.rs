@@ -349,7 +349,7 @@ fn sysinfo(process: &Process, address: u64) -> Result<u64, i64> {
         processes,
         threads: sched::live_threads() as u64,
         context_switches: sched::switch_count(),
-        version: fill_name(concat!("v", env!("CARGO_PKG_VERSION"), " (PDX-008)")),
+        version: fill_name(concat!("v", env!("CARGO_PKG_VERSION"), " (PDX-008M)")),
         arch: fill_name("x86_64"),
         build_id: fill_name(process::image::BUILD_ID),
     };
@@ -371,6 +371,13 @@ fn meminfo(process: &Process, address: u64) -> Result<u64, i64> {
         process_pages,
         caller_pages: process.pages(),
         caller_heap_bytes: process.heap_bytes(),
+        discovered_ram_bytes: crate::memory::firmware_usable_bytes(),
+        managed_bytes: frames.allocatable as u64 * 4096,
+        dma_free_frames: frames.zone_free[0] as u64,
+        dma32_free_frames: frames.zone_free[1] as u64,
+        normal_free_frames: frames.zone_free[2] as u64,
+        highest_managed_mib: frames.highest_managed >> 20,
+        phys_bits: u64::from(crate::arch::x86_64::cpu::caps().phys_bits),
     };
     write_slice(process, address, &[info])?;
     Ok(0)

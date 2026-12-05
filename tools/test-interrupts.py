@@ -2,6 +2,7 @@
 """Exercise the PDX-003 interrupt paths in headless QEMU using COM1 and QMP."""
 
 import argparse
+import os
 import json
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ import tempfile
 import time
 
 
-BOOT_TIMEOUT = 15
+BOOT_TIMEOUT = float(os.environ.get("PARADOX_BOOT_TIMEOUT", "60"))  # per marker; large debug guests drain millions of frames
 START = r"^\[paradox\] _start\(\) reached[^\n]*\n"
 
 

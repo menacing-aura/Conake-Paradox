@@ -535,6 +535,19 @@ fn mem() -> u64 {
                 info.kernel_heap_size,
                 info.process_pages
             );
+            println!(
+                "RAM discovered {} MiB, managed {} MiB, highest managed {} MiB, MAXPHYADDR {} bits",
+                info.discovered_ram_bytes >> 20,
+                info.managed_bytes >> 20,
+                info.highest_managed_mib,
+                info.phys_bits
+            );
+            println!(
+                "free by zone: DMA {} KiB, DMA32 {} MiB, Normal {} MiB",
+                info.dma_free_frames * 4,
+                (info.dma32_free_frames * 4) >> 10,
+                (info.normal_free_frames * 4) >> 10
+            );
             0
         }
         Err(error) => {

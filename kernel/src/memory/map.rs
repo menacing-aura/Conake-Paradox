@@ -28,6 +28,8 @@ pub enum RegionKind {
     BootstrapStack,
     /// The bootstrap page tables currently loaded in CR3.
     BootstrapPageTables,
+    /// PDX-008M: the frame allocator's bitmap, carved from usable RAM.
+    AllocatorMetadata,
     /// Firmware-reserved range.
     Reserved,
     /// Firmware type Paradox does not recognize; treated as reserved.
@@ -48,10 +50,27 @@ impl RegionKind {
             Self::BootInfo => 4,
             Self::BootstrapStack => 5,
             Self::BootstrapPageTables => 6,
-            Self::Reserved | Self::Unknown => 7,
-            Self::AcpiNvs => 8,
-            Self::BadMemory => 9,
+            Self::AllocatorMetadata => 7,
+            Self::Reserved | Self::Unknown => 8,
+            Self::AcpiNvs => 9,
+            Self::BadMemory => 10,
         }
+    }
+
+    /// RAM the kernel may reach through the direct map (write-back):
+    /// usable and kernel/boot-owned memory and ACPI tables. Reserved,
+    /// ACPI NVS, bad, unknown and legacy low memory are not RAM here.
+    pub const fn is_ram(self) -> bool {
+        matches!(
+            self,
+            Self::Usable
+                | Self::AcpiReclaimable
+                | Self::KernelImage
+                | Self::BootInfo
+                | Self::BootstrapStack
+                | Self::BootstrapPageTables
+                | Self::AllocatorMetadata
+        )
     }
 
     pub const fn name(self) -> &'static str {
@@ -63,6 +82,7 @@ impl RegionKind {
             Self::KernelImage => "kernel",
             Self::BootstrapStack => "boot-stack",
             Self::BootstrapPageTables => "boot-page-tables",
+            Self::AllocatorMetadata => "frame-bitmap",
             Self::Reserved => "reserved",
             Self::Unknown => "unknown",
             Self::AcpiNvs => "acpi-nvs",
@@ -115,6 +135,8 @@ pub enum MapError {
     TooManyRegions,
     /// `end < start`.
     InvertedRange,
+    /// `start + len` overflows 64 bits.
+    Overflow,
 }
 
 /// Maximum raw input ranges (firmware entries plus kernel overlays).
@@ -134,6 +156,13 @@ impl RegionList {
             regions: [MemoryRegion::EMPTY; MAX_INPUT_REGIONS],
             len: 0,
         }
+    }
+
+    /// Add `[start, start + len)`, rejecting arithmetic overflow (PDX-008M:
+    /// firmware entries near the top of the address space).
+    pub fn push_len(&mut self, start: u64, len: u64, kind: RegionKind) -> Result<(), MapError> {
+        let end = start.checked_add(len).ok_or(MapError::Overflow)?;
+        self.push(start, end, kind)
     }
 
     /// Add a range. Empty ranges are accepted and ignored.
@@ -159,6 +188,7 @@ impl RegionList {
 }
 
 /// Sorted, non-overlapping, merged physical memory map.
+#[derive(Clone)]
 pub struct MemoryMap {
     regions: [MemoryRegion; MAX_MAP_REGIONS],
     len: usize,
@@ -268,6 +298,32 @@ impl MemoryMap {
         }
         self.len = write;
         changed
+    }
+
+    /// True when any byte of `[start, end)` is RAM ([`RegionKind::is_ram`]).
+    pub fn overlaps_ram(&self, start: u64, end: u64) -> bool {
+        self.regions()
+            .iter()
+            .any(|region| region.kind.is_ram() && region.overlaps(start, end))
+    }
+
+    /// True when every byte of `[start, end)` is RAM (no gap, no non-RAM
+    /// region inside).
+    pub fn is_ram_range(&self, start: u64, end: u64) -> bool {
+        let mut cursor = start;
+        for region in self.regions() {
+            if region.end <= cursor {
+                continue;
+            }
+            if region.start > cursor || !region.kind.is_ram() {
+                return false;
+            }
+            cursor = region.end;
+            if cursor >= end {
+                return true;
+            }
+        }
+        cursor >= end
     }
 
     /// Total bytes of regions matching `kind`.

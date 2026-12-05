@@ -103,6 +103,9 @@ pub extern "C" fn _start() -> ! {
         panic!("address-space hardening failed: {error:?}");
     }
     memory::kspace::selftest();
+    // PDX-008M: capabilities, PAT, zones, >4 GiB RAM, contiguous frames,
+    // page-table reclamation, MMIO, kernel-space audit, map torture tests.
+    memory::modern::run();
     diag::checkpoint(5, format_args!(""));
 
     #[cfg(feature = "test-identity-access")]

@@ -1,7 +1,10 @@
-# Paradox syscall ABI (v2)
+# Paradox syscall ABI (v3)
 
 Status: implemented and tested in QEMU. v1 (PDX-007) calls are unchanged;
-PDX-008 adds calls 5..22 and `VERSION` now reports `2`. The single source of
+PDX-008 adds calls 5..22 and `VERSION` reported `2`. PDX-008M appends
+physical-memory totals to `MemInfo` (discovered/managed RAM, free frames per
+zone, highest managed MiB, MAXPHYADDR; sizes only, no addresses) and
+`VERSION` now reports `3`; no call changes number or meaning. The single source of
 truth for numbers, structures and limits is `abi/src/lib.rs` (`paradox-abi`),
 used by both the kernel and `libparadox`.
 

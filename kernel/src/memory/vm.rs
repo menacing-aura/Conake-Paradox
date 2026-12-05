@@ -12,7 +12,7 @@
 
 use core::ops::BitOr;
 
-use super::frame::PhysFrame;
+use super::frame::{PhysFrame, FRAME_SIZE};
 use crate::arch::x86_64::paging;
 use crate::sync::IrqLock;
 
@@ -23,24 +23,77 @@ pub const PAGE_SIZE: u64 = 4096;
 /// boot structures and the live page tables cannot be unmapped by accident.
 pub const BOOTSTRAP_IDENTITY_END: u64 = 1 << 30;
 
-/// Intent-level mapping permissions. Absence of a flag is the restrictive
-/// default: read-only, non-executable, supervisor-only, cached.
+/// PDX-008M: the memory (cache) type of a mapping. Architecture code turns
+/// it into PAT/PCD/PWT bits (see `arch::x86_64::paging` for the PAT layout);
+/// generic callers never see raw PAT combinations.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemoryType {
+    /// Normal RAM. The default.
+    WriteBack,
+    /// Write-through (cached reads, writes go to memory).
+    WriteThrough,
+    /// Strong uncacheable: device MMIO, VGA.
+    Uncached,
+    /// Write-combining: future framebuffers.
+    WriteCombining,
+}
+
+impl MemoryType {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::WriteBack => "WB",
+            Self::WriteThrough => "WT",
+            Self::Uncached => "UC",
+            Self::WriteCombining => "WC",
+        }
+    }
+
+    const fn bits(self) -> u8 {
+        match self {
+            Self::WriteBack => 0,
+            Self::WriteThrough => 1,
+            Self::Uncached => 2,
+            Self::WriteCombining => 3,
+        }
+    }
+}
+
+/// Intent-level mapping permissions plus a memory type. Absence of a flag is
+/// the restrictive default: read-only, non-executable, supervisor-only,
+/// write-back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PageFlags(u8);
 
 impl PageFlags {
-    /// Read-only, no-execute, supervisor-only.
+    /// Read-only, no-execute, supervisor-only, write-back.
     pub const READ_ONLY: Self = Self(0);
     pub const WRITABLE: Self = Self(1 << 0);
     pub const EXECUTABLE: Self = Self(1 << 1);
-    /// Accessible from user mode (ring 3). Nothing sets this yet; it exists
-    /// so user/supervisor separation is part of the interface from day one.
+    /// Accessible from user mode (ring 3).
     pub const USER: Self = Self(1 << 2);
-    pub const NO_CACHE: Self = Self(1 << 3);
     pub const GLOBAL: Self = Self(1 << 4);
+    const TYPE_SHIFT: u8 = 5;
+    const TYPE_MASK: u8 = 0b11 << Self::TYPE_SHIFT;
 
+    /// Permission bits of `other` are all present (the memory type is
+    /// compared with [`PageFlags::memory_type`], not here).
     pub const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
+        let other = other.0 & !Self::TYPE_MASK;
+        self.0 & other == other
+    }
+
+    /// The same permissions with memory type `kind`.
+    pub const fn with_type(self, kind: MemoryType) -> Self {
+        Self(self.0 & !Self::TYPE_MASK | kind.bits() << Self::TYPE_SHIFT)
+    }
+
+    pub const fn memory_type(self) -> MemoryType {
+        match (self.0 & Self::TYPE_MASK) >> Self::TYPE_SHIFT {
+            0 => MemoryType::WriteBack,
+            1 => MemoryType::WriteThrough,
+            2 => MemoryType::Uncached,
+            _ => MemoryType::WriteCombining,
+        }
     }
 
     pub const fn bits(self) -> u8 {
@@ -108,6 +161,13 @@ pub enum MapError {
     OutOfFrames,
     /// Non-executable mapping requested but the CPU lacks NX support.
     NoExecuteUnsupported,
+    /// PDX-008M: the physical address is beyond the CPU's MAXPHYADDR.
+    PhysicalOutOfRange,
+    /// PDX-008M: the memory type needs PAT and the CPU has none.
+    MemoryTypeUnsupported,
+    /// PDX-008M: a non-write-back mapping of RAM that the direct map
+    /// already maps write-back (incompatible cache alias).
+    CacheAlias,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -154,6 +214,11 @@ pub fn map_page(
     }
     if flags.contains(PageFlags::WRITABLE) && flags.contains(PageFlags::EXECUTABLE) {
         return Err(MapError::WritableExecutable);
+    }
+    // PDX-008M cache-alias rule: RAM is direct-mapped write-back, so a
+    // second mapping of a RAM frame must be write-back too.
+    if flags.memory_type() != MemoryType::WriteBack && super::is_ram(frame.start(), FRAME_SIZE) {
+        return Err(MapError::CacheAlias);
     }
     let _guard = PAGE_TABLE_LOCK.lock();
     // SAFETY: the lock serializes page-table writers; protected ranges that

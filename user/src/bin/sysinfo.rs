@@ -29,6 +29,15 @@ fn main() -> i32 {
         info.usable_bytes >> 20,
         (info.free_frames * 4096) >> 20
     );
+    if let Ok(memory) = sys::meminfo() {
+        println!(
+            "Physical RAM    {} MiB discovered, {} MiB managed (DMA32 {} MiB, Normal {} MiB free)",
+            memory.discovered_ram_bytes >> 20,
+            memory.managed_bytes >> 20,
+            (memory.dma32_free_frames * 4) >> 10,
+            (memory.normal_free_frames * 4) >> 10
+        );
+    }
     println!("Processes       {}", info.processes);
     println!("Threads         {}", info.threads);
     println!("Context switches {}", info.context_switches);

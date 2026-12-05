@@ -163,9 +163,9 @@ Type each command and note pass/fail. Expected output in brackets.
 | # | Command | Expect |
 |---|---|---|
 | 1 | `help` | command list |
-| 2 | `version` / `uname -a` | v0.0.1, ABI v2, x86_64 |
-| 3 | `sysinfo` | ABI v2, process count |
-| 4 | `mem` | usable/free KiB roughly matches the machine's RAM below 4 GiB |
+| 2 | `version` / `uname -a` | v0.0.1, ABI v2 (ABI v3 and "PDX-008M" on PDX-008M images), x86_64 |
+| 3 | `sysinfo` | ABI v2 (v3 on PDX-008M: also a Physical RAM line), process count |
+| 4 | `mem` | usable/free KiB roughly matches the machine's RAM below 4 GiB (PDX-008M: all RAM, plus `RAM discovered/managed`, MAXPHYADDR 36 expected on the i5-2520M, and free per zone; write all three lines down) |
 | 5 | `uptime`, wait 60 s by a clock, `uptime` | difference ≈ 60 s (timer accuracy) |
 | 6 | `ps` / `threads` | init (PID 1), shell, idle |
 | 7 | `hello world` | "Hello from Paradox userspace! ... ring 3", arg 1: world |
@@ -173,7 +173,7 @@ Type each command and note pass/fail. Expected output in brackets.
 | 9 | `hello one two \| wc` | `3 lines, ...` |
 | 10 | `procdemo` | pipe carried bytes, status sum 6 |
 | 11 | `utest isolation` | `PASS` |
-| 12 | `utest attack` | 16 lines (15 on PDX-008H images), `utest attack: PASS` |
+| 12 | `utest attack` | 17 lines on PDX-008M, 16 on PDX-008HH, 15 on PDX-008H images, `utest attack: PASS` |
 | 13 | `crash-test`, then `echo $?` | `Process N crashed: page fault at 0x0 ...`, then `142`; shell survives |
 | 14 | `utest spawnloop 20` | `free frames X -> X, kernel heap Y -> Y bytes: PASS` |
 | 15 | `utest spin`, then Ctrl+C | program ends, prompt returns |
@@ -204,9 +204,24 @@ clean record of the first blocker is the deliverable.
 BIOS/CSM boot through GRUB2 Multiboot2; VGA text mode at 0xB8000; legacy
 8259 PIC and 8254 PIT; i8042 PS/2 keyboard (or USB legacy emulation);
 COM1 at 0x3F8 (optional); NX and CR0.WP available; firmware memory map with
-usable RAM below 4 GiB for the frame allocator (RAM above 4 GiB is direct-
-mapped but not allocated); single CPU (APs stay parked by firmware); no
+usable RAM below 4 GiB for the frame allocator on PDX-008H/HH (PDX-008M
+allocates RAM above 4 GiB too, programs IA32_PAT and uses 1 GiB pages when
+CPUID reports them); single CPU (APs stay parked by firmware); no
 ACPI, APIC, HPET, PCI, USB or storage drivers.
+
+## PDX-008M memory smoke (only after PDX-008M passes manager review)
+
+A separate PDX-008M hardware ISO will be prepared after review. On the
+i5-2520M (8 GiB, so RAM above 4 GiB exists) the extra things to record:
+
+- COM1 or a photo of the boot lines `cpu: MAXPHYADDR=...` (expect 36 bits,
+  pat=true, 1g-pages as reported) and `memory: zones: ... Normal N KiB`
+  (Normal must be non-zero with 8 GiB installed).
+- That checkpoint 5 (address space) passes: the PDX-008M self-test (PAT,
+  >4 GiB frame, zones, contiguous, MMIO map of the IOAPIC page without access,
+  audit, torture) runs right before it; a failure shows the red panic rows.
+- `mem` lines 2-3 (discovered/managed/highest/MAXPHYADDR, free per zone).
+- `utest attack` (17 lines), `utest spawnloop 20`, `reboot`, `shutdown`.
 
 ## Results form (copy, fill in, send back)
 

@@ -14,6 +14,7 @@ const TAG_MEMORY_MAP: u32 = 6;
 /// Generous sanity bound; GRUB's structure is normally a few KiB.
 const MAX_INFO_SIZE: u64 = 1 << 20;
 /// Architectural maximum physical address width on x86_64 (52 bits).
+/// Architectural ceiling of x86_64 physical addresses (MAXPHYADDR <= 52).
 const MAX_PHYS: u64 = 1 << 52;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -141,25 +142,40 @@ fn parse_memory_map(
     }
     let mut entry = offset + 16;
     while entry + entry_size <= offset + size {
-        let base = read_u64(bytes, entry);
-        let length = read_u64(bytes, entry + 8);
-        let kind = match read_u32(bytes, entry + 16) {
-            1 => RegionKind::Usable,
-            2 => RegionKind::Reserved,
-            3 => RegionKind::AcpiReclaimable,
-            4 => RegionKind::AcpiNvs,
-            5 => RegionKind::BadMemory,
-            _ => RegionKind::Unknown,
-        };
+        let (start, end, kind) = firmware_region(
+            read_u64(bytes, entry),
+            read_u64(bytes, entry + 8),
+            read_u32(bytes, entry + 16),
+            crate::arch::x86_64::cpu::caps().phys_limit(),
+        );
         out.firmware_entries += 1;
-        // Clip to the architectural physical limit; an overflowing length is
-        // clipped too rather than wrapping.
-        let start = base.min(MAX_PHYS);
-        let end = base.saturating_add(length).min(MAX_PHYS);
         out.firmware.push(start, end, kind)?;
         entry += entry_size;
     }
     Ok(())
+}
+
+/// Convert one Multiboot2 memory-map entry. PDX-008M: clip to the detected
+/// MAXPHYADDR limit (`phys_limit`, never above the architectural 2^52); an
+/// overflowing length is clipped too rather than wrapping.
+pub fn firmware_region(
+    base: u64,
+    length: u64,
+    kind: u32,
+    phys_limit: u64,
+) -> (u64, u64, RegionKind) {
+    let kind = match kind {
+        1 => RegionKind::Usable,
+        2 => RegionKind::Reserved,
+        3 => RegionKind::AcpiReclaimable,
+        4 => RegionKind::AcpiNvs,
+        5 => RegionKind::BadMemory,
+        _ => RegionKind::Unknown,
+    };
+    let limit = phys_limit.min(MAX_PHYS);
+    let start = base.min(limit);
+    let end = base.saturating_add(length).min(limit);
+    (start, end, kind)
 }
 
 fn read_u32(bytes: &[u8], offset: u32) -> u32 {

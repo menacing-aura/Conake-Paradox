@@ -1,6 +1,7 @@
 //! x86_64 boot handoff and bootstrap CPU setup.
 
 pub mod context;
+pub mod cpu;
 mod gdt;
 mod interrupts;
 pub mod paging;

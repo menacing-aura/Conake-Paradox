@@ -9,7 +9,7 @@ OUT=target/boot-test
 rm -rf "$OUT" && mkdir -p "$OUT"
 SERIAL="$OUT/serial.log"
 MON="$OUT/monitor.sock"
-BOOT_WAIT="${BOOT_WAIT:-8}"
+BOOT_WAIT="${BOOT_WAIT:-25}"  # PDX-008M: debug boot runs the memory torture suite (~11 s under TCG)
 
 qemu-system-x86_64 \
     -machine pc -m 128M \

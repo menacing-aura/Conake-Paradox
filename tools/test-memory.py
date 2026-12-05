@@ -28,8 +28,8 @@ NORMAL_MARKERS = [
     r"memory: multiboot2 info 0x[0-9a-f]+-0x[0-9a-f]+, \d+ firmware entries",
     r"memory: map",
     r"memory: discovered=\d+ KiB firmware-usable=\d+ KiB usable=\d+ KiB reserved=\d+ KiB withheld=\d+ KiB",
-    r"memory: allocatable frames=\d+ \(\d+ KiB\) untracked-above-4GiB=\d+ KiB",
-    r"memory: paging cr3=0x[0-9a-f]+ nx=true wp=true",
+    r"memory: allocatable frames=\d+ \(\d+ KiB\) unmanaged-usable=0 KiB",
+    r"memory: paging cr3=0x[0-9a-f]+ nx=true wp=true pat=true \(0x0007010600070406\)",
     r"memory test: map normalized: \d+ regions \(\d+ usable\), sorted and disjoint",
     r"memory test: reserved audit: \d+ protected/non-usable frames checked, 0 allocatable",
     r"memory test: allocated 64 distinct usable frames 0x[0-9a-f]+\.\.0x[0-9a-f]+",
@@ -42,7 +42,7 @@ NORMAL_MARKERS = [
     r"memory test: overwrite refused; explicit replace -> 0x[0-9a-f]+ visible immediately \(TLB invalidated\)",
     r"memory test: unmap returned 0x[0-9a-f]+; translate reports NotMapped; second unmap rejected",
     r"memory test: flags: .* encoded distinctly",
-    r"memory test: test consumed \d+ frames at peak, 3 retained as page tables",
+    r"memory test: test consumed \d+ frames at peak, 1 retained as page tables \(P3 kept, emptied P2/P1 reclaimed\)",
     r"memory test: PASS",
     r"idle: interrupts enabled",
     r"timer alive",
@@ -71,7 +71,7 @@ def check_normal(monitor, serial, ram_mib):
     if frames != drained:
         raise RuntimeError(f"drained {drained} frames but {frames} are allocatable")
     # Usable RAM must be most of the guest RAM, but strictly less than it.
-    tracked_mib = min(ram_mib, 4096)
+    tracked_mib = ram_mib  # PDX-008M: RAM above 4 GiB is managed too
     if not (tracked_mib * 1024 * 0.80 < usable < ram_mib * 1024):
         raise RuntimeError(f"implausible usable={usable} KiB for -m {ram_mib}M")
     if frames * 4 > usable:

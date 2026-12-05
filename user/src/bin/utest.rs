@@ -123,7 +123,7 @@ enum Expect {
 }
 
 fn attack() -> i32 {
-    let cases: [(&str, &str, Expect); 16] = [
+    let cases: [(&str, &str, Expect); 17] = [
         (
             "kernel-read",
             "read kernel image 0xffffffff80100000",
@@ -166,6 +166,11 @@ fn attack() -> i32 {
         (
             "old-identity",
             "read retired identity address 0x30000000",
+            Expect::Crash(14),
+        ),
+        (
+            "mmio",
+            "read the kernel's VGA MMIO mapping 0xffffc00040000000",
             Expect::Crash(14),
         ),
     ];
@@ -258,6 +263,7 @@ fn action(kind: &str) -> i32 {
             "crash" => ptr::read_volatile(ptr::null::<u64>()) as i32,
             "direct-map" => ptr::read_volatile(0xffff_8000_0010_0000u64 as *const u64) as i32,
             "old-identity" => ptr::read_volatile(0x3000_0000 as *const u64) as i32,
+            "mmio" => ptr::read_volatile(0xffff_c000_4000_0000u64 as *const u64) as i32,
             _ => 2,
         }
     }

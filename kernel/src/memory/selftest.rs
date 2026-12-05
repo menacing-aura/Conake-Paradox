@@ -4,7 +4,7 @@
 
 use core::fmt::Write;
 
-use super::frame::{FreeError, PhysFrame, FRAME_SIZE, MAX_TRACKED_PHYS};
+use super::frame::{FreeError, PhysFrame, Zone, FRAME_SIZE};
 use super::map::RegionKind;
 use super::vm::{self, MapError, MapMode, PageFlags, PageSize, Translation, UnmapError};
 use super::{allocate_frame, frame_stats, free_frame, phys_to_virt, FRAMES};
@@ -66,7 +66,7 @@ pub(super) fn run() {
     let drained = check_drain_and_restore();
     let page_tables = check_virtual_memory();
     report(format_args!(
-        "test consumed {} frames at peak, {} retained as page tables",
+        "test consumed {} frames at peak, {} retained as page tables (P3 kept, emptied P2/P1 reclaimed)",
         drained, page_tables
     ));
     crate::serial::write_str("[paradox] memory test: PASS\n");
@@ -111,10 +111,13 @@ fn check_map() {
 
 fn check_reserved_audit() {
     let frames = FRAMES.lock();
+    // PDX-008M: frames above the highest managed frame are not in any
+    // segment, so they cannot be allocatable; audit up to there.
+    let ceiling = frames.stats().highest_managed;
     let mut audited = 0u64;
     let mut check_range = |start: u64, end: u64, what: &str| {
         let first = start / FRAME_SIZE;
-        let last = end.min(MAX_TRACKED_PHYS).div_ceil(FRAME_SIZE);
+        let last = end.min(ceiling).div_ceil(FRAME_SIZE);
         for index in first..last {
             let frame = PhysFrame::from_start(index * FRAME_SIZE).expect("aligned");
             check!(
@@ -242,8 +245,20 @@ fn check_drain_and_restore() -> usize {
     );
     let mut frames = FRAMES.lock();
     let mut drained = 0usize;
+    // PDX-008M: generic order is Normal, DMA32, DMA, ascending inside each
+    // zone, so strictly increasing addresses per zone prove uniqueness.
+    let mut last = [None::<u64>; 3];
+    let mut highest = 0;
     while let Some(frame) = frames.allocate() {
         assert_not_protected(frame);
+        let zone = Zone::of(frame.start()) as usize;
+        check!(
+            last[zone].is_none_or(|previous| previous < frame.start()),
+            "frame {:#x} handed out twice or out of order",
+            frame.start()
+        );
+        last[zone] = Some(frame.start());
+        highest = highest.max(frame.end());
         drained += 1;
     }
     check!(
@@ -267,7 +282,7 @@ fn check_drain_and_restore() -> usize {
             continue;
         }
         let first = region.start.div_ceil(FRAME_SIZE);
-        let last = region.end.min(MAX_TRACKED_PHYS) / FRAME_SIZE;
+        let last = region.end.min(frames.stats().managed_limit) / FRAME_SIZE;
         for frame_index in first..last {
             let frame = PhysFrame::from_start(frame_index * FRAME_SIZE).expect("aligned");
             check!(
@@ -286,9 +301,15 @@ fn check_drain_and_restore() -> usize {
         frames.stats().free == stats.allocatable,
         "free count not restored"
     );
+    frames
+        .check_consistency()
+        .unwrap_or_else(|problem| panic!("memory test failed: allocator metadata: {problem}"));
     drop(frames);
     report(format_args!(
         "drain: {drained} frames allocated, none protected, exhaustion returns None, all restored"
+    ));
+    report(format_args!(
+        "drain: all frames unique (ascending per zone), highest frame end {highest:#x}, zone counts and metadata consistent"
     ));
     drained
 }
@@ -521,9 +542,11 @@ fn check_virtual_memory() -> usize {
         "freeing A/B failed"
     );
     let retained = free_before - frame_stats().free;
+    // PDX-008M: the new P3 (a top-level kernel subtree, shared with every
+    // process root) stays; the emptied P2 and P1 were reclaimed.
     check!(
-        retained == 3,
-        "expected 3 new page tables, {retained} retained"
+        retained == 1,
+        "expected 1 retained page table (P3), {retained} retained"
     );
     retained
 }

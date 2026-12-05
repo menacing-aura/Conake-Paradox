@@ -26,6 +26,14 @@ fn main() -> i32 {
         before.free_frames, before.total_frames
     );
     println!(
+        "Zones free       DMA {} KiB, DMA32 {} MiB, Normal {} MiB (managed {} MiB, highest {} MiB)",
+        before.dma_free_frames * 4,
+        (before.dma32_free_frames * 4) >> 10,
+        (before.normal_free_frames * 4) >> 10,
+        before.managed_bytes >> 20,
+        before.highest_managed_mib
+    );
+    println!(
         "Kernel heap      {} of {} bytes in use",
         before.kernel_heap_used, before.kernel_heap_size
     );

@@ -163,9 +163,9 @@ process can reach I/O ports (IOPL 0), map physical memory, or change CR3.
 PS/2 keyboard and checks COM2. Highlights: PID 1, ring-3 shell, idle HLT with
 IF=1 while the shell blocks in READ, quoting, `$?`, registry programs,
 pipes, user heap, `utest isolation` (same VA, separate frames), `utest
-attack` (15 malicious actions: kernel read/write, exec stack/heap, write
+attack` (17 malicious actions on PDX-008M: kernel read/write, exec stack/heap, write
 code, I/O port, CLI, bad syscall, kernel/unmapped pointers, unprivileged
-shutdown, heap limit, process bomb, direct-map read, retired identity read), crash report, Ctrl+C on a spinning
+shutdown, heap limit, process bomb, direct-map read, retired identity read, old low image read, VGA MMIO window read), crash report, Ctrl+C on a spinning
 program (preemption), line editing and history, `utest spawnloop 20` with
 zero frame and heap leak, no zombies after the session, then shutdown or
 reboot through init.

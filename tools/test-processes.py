@@ -20,7 +20,7 @@ CREATED = re.compile(
     re.MULTILINE,
 )
 KERNEL_ROOT = re.compile(
-    r"^\[paradox\] memory: paging cr3=(0x[0-9a-f]+) nx=true wp=true$",
+    r"^\[paradox\] memory: paging cr3=(0x[0-9a-f]+) nx=true wp=true pat=true \(0x0007010600070406\)$",
     re.MULTILINE,
 )
 EXITS = re.compile(r"^\[paradox\] process exit: pid=(\d+) tid=(\d+) status=(\d+)$", re.MULTILINE)
