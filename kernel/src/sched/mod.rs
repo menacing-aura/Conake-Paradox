@@ -615,6 +615,10 @@ pub fn thread_entry(entry: usize, arg: usize) -> ! {
 pub fn run_idle() -> ! {
     // PDX-008H: leave the bootstrap stack for a guarded kernel stack so the
     // bootstrap stack can be reclaimed. The idle thread keeps it forever.
+    // Interrupts stay off until the reclaim is done, so no other thread can
+    // run (and sample frame counts) in the middle of it (PDX-008HH fix of a
+    // rare scheduler self-test race).
+    arch::disable_interrupts_saved();
     let stack = KernelStack::new().unwrap_or_else(|error| panic!("idle stack: {error:?}"));
     let top = stack.top();
     {
@@ -634,6 +638,7 @@ pub fn run_idle() -> ! {
 
 extern "C" fn idle_loop() -> ! {
     crate::memory::kspace::reclaim_boot_stack();
+    arch::restore_interrupts(true);
     loop {
         reap();
         arch::wait_for_interrupt();

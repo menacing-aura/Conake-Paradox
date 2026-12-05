@@ -33,7 +33,8 @@ FAULTS = re.compile(
 # For #PF, the error bits distinguish a missing translation, protection,
 # writing a read-only page, and fetching instructions from an NX page.
 EXPECTED_FAULTS = {
-    "S": ("14", "0x5", "0x100000"),
+    # PDX-008HH: the kernel image lives at 0xffffffff80100000 (supervisor).
+    "S": ("14", "0x5", "0xffffffff80100000"),
     # PDX-008H: VGA's identity address is no longer mapped at all.
     "L": ("14", "0x4", "0xb8000"),
     "X": ("14", "0x15", "0x8000001000"),

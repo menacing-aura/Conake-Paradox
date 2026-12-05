@@ -127,7 +127,7 @@ and before the scheduler, with interrupts disabled:
 
    | Range | P4 slot | Mapping |
    |---|---:|---|
-   | `0x100000 .. __paradox_kernel_end` | 0 | kernel image at its link address, 4 KiB pages: `.boot` (Multiboot2 header + 32-bit trampoline) R+NX, `.text` R+X, `.rodata` R+NX, `.data`/`.bss` R+W+NX; the bootstrap page tables are left out |
+   | `0xffffffff80100000 .. __paradox_kernel_end` | 511 | kernel image at its higher-half link address (PDX-008HH, virtual = physical + `KERNEL_VMA`), 4 KiB pages: `.boot` (Multiboot2 header + 32-bit trampoline) R+NX, `.text` R+X, `.rodata` R+NX, `.data`/`.bss` R+W+NX; the bootstrap page tables are left out |
    | `0xffff800000000000 + P` | 256 | direct map of RAM-type regions only (Usable, AcpiReclaimable, KernelImage, BootInfo, BootstrapStack, BootstrapPageTables), R+W+NX, 2 MiB pages where a whole block is RAM and outside the image's text/rodata, 4 KiB elsewhere; text/rodata frames are aliased R+NX |
    | `0xffffc00040000000` | 384 | VGA text page 0xB8000, R+W+NX, uncached (PCD+PWT) |
    | `0xffffc000..`, `0xffffd000..`, `0xffffe000..` | 384, 416, 448 | memory self-test scratch, kernel heap, kernel stacks: the existing subtrees, shared unchanged |
@@ -141,8 +141,8 @@ and before the scheduler, with interrupts disabled:
    Page-table code, the frame allocator, process copies and user address
    spaces all go through `phys_to_virt`, so they moved with it. VGA output
    (`vga.rs`, console) uses the VGA window.
-3. Reclaim the three bootstrap page-table frames (12 KiB): no root
-   references them any more.
+3. Reclaim the four bootstrap page-table frames (16 KiB: P4, identity P3,
+   higher-half P3, shared P2): no root references them any more.
 4. Reclaim the Multiboot2 information when it lies outside the kernel
    image's page span. Under QEMU+GRUB it lies inside the image span (GRUB
    places it in `.bss` space), so 0 KiB is reclaimed: those bytes are image
@@ -152,37 +152,59 @@ and before the scheduler, with interrupts disabled:
    unmaps the bootstrap stack from the image mapping and returns its 16
    frames (64 KiB) to the allocator.
 
-Low mappings that remain: only the kernel image, because the kernel is
-linked and executed at 1 MiB. Its P4[0] subtree is copied into every user
-address space as supervisor-only (interrupts, syscalls and the ring-3 entry
-trampoline execute there while a user CR3 is active). Page 0, legacy low
-memory, `0xB8000` and the rest of 0..1 GiB now fault, for the kernel and for
+Low mappings that remain: **none** (PDX-008HH). The kernel root's lower
+half (P4[0..255]) is empty. Page 0, legacy low memory, `0xB8000`, the old
+1 MiB image address and the rest of 0..1 GiB fault, for the kernel and for
 userspace.
 
-User address spaces copy P4[0] (image) and P4[256..511] (direct map, VGA,
-heap, stacks) from the kernel root, with USER cleared; P4[1] stays private.
-New top-level kernel slots created after a process exists would not appear
-in it (none are created today).
+User address spaces copy P4[256..511] (direct map, VGA, heap, stacks,
+kernel image) from the kernel root, with USER cleared; the lower half is the
+process's own (today P4[1]; P4[0] stays empty). New top-level kernel slots
+created after a process exists would not appear in it (none are created
+today).
 
-Remaining step (not done): relink the kernel to the higher half
-(e.g. 0xffffffff80000000, code model `kernel`). That needs a new boot
-trampoline that maps both the load address and the high address, and lets
-P4[0] become entirely user-owned.
+### Higher-half kernel (PDX-008HH, implemented)
+
+Status: implemented and tested in QEMU (debug and release). Real-hardware
+re-test on the PDX-008H laptop pending.
+
+- `kernel/linker.ld`: `KERNEL_VMA = 0xffffffff80000000`. Only `.boot`
+  (Multiboot2 header, 32-bit trampoline, its GDT) is linked at its physical
+  address 1 MiB. `.text`, `.rodata`, `.data`, `.bss` are linked at
+  `KERNEL_VMA + physical` with `AT()` load addresses, so GRUB still loads the
+  ELF at 1 MiB (program headers carry physical `p_paddr`). Rust is built
+  with `-C code-model=kernel` (top 2 GiB, sign-extended 32-bit addresses).
+- `boot.s`: paging is off, so the trampoline uses linker-defined `*_phys`
+  symbols for its stack, page tables and the saved Multiboot2 values. It
+  maps physical 0..1 GiB twice with one shared P2 of 2 MiB pages: identity
+  (P4[0] -> P3 low[0]) for itself and early physical access, and
+  `KERNEL_VMA` (P4[511] -> P3 high[510]). In long mode it loads the
+  higher-half stack and jumps to the higher-half `_start` with an absolute
+  `movabs` + `call`.
+- `arch::KernelLayout` reports physical addresses (`kernel_phys(v) = v -
+  KERNEL_VMA`); `kspace` maps image frame `P` at `KERNEL_VMA + P`, skips the
+  bootstrap P4[511] when sharing kernel slots, and leaves P4[0] empty.
+- `vm::map_page`/`unmap_page` refuse the image window (`>= KERNEL_VMA`) as
+  well as the old low 1 GiB.
+- Early boot (before `harden`) still reaches physical memory and VGA
+  through the trampoline's identity half; nothing uses it afterwards.
 
 Invariants kept: never unmap the running RIP/RSP, the active tables or the
 GDT/IDT/TSS; switch with a single CR3 load; W^X everywhere (no writable
 alias of kernel code); supervisor-only kernel mappings; `vm::map_page` still
-refuses virtual addresses below 1 GiB.
+refuses virtual addresses below 1 GiB and the kernel image window.
 
 Verification: `tools/test-address-space.py` checks the boot self-test
-(`kspace::selftest`: old identity addresses unmapped, only image pages in
-P4[0], no huge or user entries there, section permissions, direct-map
+(`kspace::selftest`: old identity addresses and the old 1 MiB image
+address unmapped, kernel lower half empty, only image pages in P4[511],
+no huge or user entries there, section permissions, direct-map
 permissions and the read-only text alias, data coherence between the direct
 map and a second mapping, VGA window, reclaim counts) at 128 MiB, 2 GiB and
 5 GiB, then init and the shell. `--identity-fault` boots an image whose
 kernel reads 0x30000000 and expects `#PF error=0x0 cr2=0x30000000` and a
-halt. `utest attack` adds user reads of the direct map and of a retired
-identity address (both must crash the process with #PF).
+halt. `utest attack` adds user reads of the higher-half image, the old low
+image address, the direct map and a retired identity address (all must
+crash the process with #PF).
 
 ## Security invariants
 

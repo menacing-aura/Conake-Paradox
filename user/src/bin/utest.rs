@@ -123,10 +123,15 @@ enum Expect {
 }
 
 fn attack() -> i32 {
-    let cases: [(&str, &str, Expect); 15] = [
+    let cases: [(&str, &str, Expect); 16] = [
         (
             "kernel-read",
-            "read kernel image 0x100000",
+            "read kernel image 0xffffffff80100000",
+            Expect::Crash(14),
+        ),
+        (
+            "old-image",
+            "read the old low kernel image 0x100000",
             Expect::Crash(14),
         ),
         (
@@ -210,7 +215,8 @@ fn action(kind: &str) -> i32 {
     // turn into a contained process crash or an error return.
     unsafe {
         match kind {
-            "kernel-read" => ptr::read_volatile(0x10_0000 as *const u64) as i32,
+            "kernel-read" => ptr::read_volatile(0xffff_ffff_8010_0000u64 as *const u64) as i32,
+            "old-image" => ptr::read_volatile(0x10_0000 as *const u64) as i32,
             "kernel-write" => {
                 ptr::write_volatile(0xffff_d000_0000_0000u64 as *mut u64, 1);
                 0
@@ -276,6 +282,7 @@ fn bad_pointers() -> i32 {
     let checks = [
         sys::raw(nr::WRITE, 1, kernel, 16),
         sys::raw(nr::WRITE, 1, 0x10_0000, 16),
+        sys::raw(nr::WRITE, 1, 0xffff_ffff_8010_0000, 16),
         sys::raw(nr::WRITE, 1, 0, 1),
         sys::raw(nr::WRITE, 1, u64::MAX - 4, 16),
         sys::raw(nr::READ, 0, kernel, 16),

@@ -472,13 +472,13 @@ impl UserAddressSpace {
             owned: Vec::new(),
         };
         let root = space.root_phys();
-        // SAFETY: the new root is exclusively owned. P4 slot 1 is reserved for
-        // private process mappings. Copy P4 slot 0 for the kernel identity
-        // window, and slots 256+ for kernel high mappings; clear USER at every
-        // shared P4 entry so ring 3 cannot reach supervisor-only mappings.
+        // SAFETY: the new root is exclusively owned. The lower half belongs to
+        // the process (P4 slot 0 stays empty: PDX-008HH moved the kernel
+        // image to slot 511). Copy slots 256+ for kernel high mappings; clear
+        // USER at every shared P4 entry so ring 3 cannot reach them.
         unsafe {
             for index in 0..ENTRIES {
-                let entry = if index == 0 || index >= ENTRIES / 2 {
+                let entry = if index >= ENTRIES / 2 {
                     table(kernel_root).add(index).read_volatile() & !USER
                 } else {
                     0

@@ -173,7 +173,7 @@ Type each command and note pass/fail. Expected output in brackets.
 | 9 | `hello one two \| wc` | `3 lines, ...` |
 | 10 | `procdemo` | pipe carried bytes, status sum 6 |
 | 11 | `utest isolation` | `PASS` |
-| 12 | `utest attack` | 15 lines, `utest attack: PASS` |
+| 12 | `utest attack` | 16 lines (15 on PDX-008H images), `utest attack: PASS` |
 | 13 | `crash-test`, then `echo $?` | `Process N crashed: page fault at 0x0 ...`, then `142`; shell survives |
 | 14 | `utest spawnloop 20` | `free frames X -> X, kernel heap Y -> Y bytes: PASS` |
 | 15 | `utest spin`, then Ctrl+C | program ends, prompt returns |

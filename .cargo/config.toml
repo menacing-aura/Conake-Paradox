@@ -3,7 +3,9 @@ target = "x86_64-unknown-none"
 
 [target.x86_64-unknown-none]
 rustflags = [
-  # Non-PIE executable linked at 1 MiB so a Multiboot2 loader can place it.
+  # Non-PIE executable loaded at physical 1 MiB by a Multiboot2 loader.
   "-C", "relocation-model=static",
+  # PDX-008HH: linked at 0xffffffff80000000 (top 2 GiB).
+  "-C", "code-model=kernel",
   "-C", "link-arg=-Tkernel/linker.ld",
 ]

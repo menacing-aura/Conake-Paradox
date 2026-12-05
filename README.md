@@ -117,7 +117,8 @@ done
 ```
 
 The PDX-008H address-space test checks that the kernel runs on its own root
-(kernel image at its 1 MiB link address, higher-half direct map at
+(kernel image linked in the higher half at `0xffffffff80100000` with the
+lower half empty (PDX-008HH), higher-half direct map at
 `0xffff800000000000`, uncached VGA window) with the 0..1 GiB bootstrap
 identity map retired and the bootstrap page tables and stack reclaimed; see
 docs/memory.md.

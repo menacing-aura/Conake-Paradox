@@ -39,8 +39,8 @@ def check_normal(monitor, serial, ram_mib):
     position = expect(monitor, serial, position, r"address space: kernel root [^\n]*\n")
     match = re.search(
         r"^\[paradox\] address space: kernel root 0x[0-9a-f]+; direct map 0xffff800000000000 "
-        r"for RAM below (\d+) MiB \((\d+) x 2 MiB, (\d+) x 4 KiB\); image (0x[0-9a-f]+)-(0x[0-9a-f]+) "
-        r"\((\d+) pages\); VGA window 0xffffc00040000000$",
+        r"for RAM below (\d+) MiB \((\d+) x 2 MiB, (\d+) x 4 KiB\); image phys (0x[0-9a-f]+)-(0x[0-9a-f]+) "
+        r"at 0xffffffff80100000 \((\d+) pages\); lower half empty; VGA window 0xffffc00040000000$",
         pdx003.serial_log(serial),
         re.MULTILINE,
     )
@@ -50,11 +50,11 @@ def check_normal(monitor, serial, ram_mib):
     if direct_mib < ram_mib * 0.9 or direct_mib > ram_mib + 4096:
         raise RuntimeError(f"direct map reaches {direct_mib} MiB for -m {ram_mib}M")
     for marker in (
-        r"address space: bootstrap identity map retired; reclaimed boot page tables 12 KiB, boot info \d+ KiB\n",
-        r"address space test: low memory: only the kernel image \(\d+ pages, supervisor\) remains below 1 GiB: PASS\n",
+        r"address space: bootstrap identity map retired; reclaimed boot page tables 16 KiB, boot info \d+ KiB\n",
+        r"address space test: lower half empty \(no identity or low image mapping\); image slot 511: \d+ supervisor pages at 0xffffffff80100000: PASS\n",
         r"address space test: image W\^X: text R\+X, rodata R\+NX, data R\+W\+NX, boot tables unmapped: PASS\n",
         r"address space test: direct map 0xffff800000000000\.\.\+0x[0-9a-f]+: RW\+NX supervisor, kernel text alias R\+NX, data coherent: PASS\n",
-        r"address space test: VGA window, reclaimed 3 boot page-table frames and \d+ boot-info frames: PASS\n",
+        r"address space test: VGA window, reclaimed 4 boot page-table frames and \d+ boot-info frames: PASS\n",
         r"address space test: PASS\n",
         r"idle: interrupts enabled\n",
         r"address space: idle moved to a guarded kernel stack; reclaimed boot stack 64 KiB\n",
@@ -66,7 +66,7 @@ def check_normal(monitor, serial, ram_mib):
     log = pdx003.serial_log(serial)
     if re.search(r"^\[paradox\] (fatal exception|KERNEL PANIC)", log, re.MULTILINE):
         raise RuntimeError("fatal kernel error")
-    print(f"direct map below {direct_mib} MiB: {match[2]} x 2 MiB + {match[3]} x 4 KiB; image {match[4]}-{match[5]}")
+    print(f"direct map below {direct_mib} MiB: {match[2]} x 2 MiB + {match[3]} x 4 KiB; image phys {match[4]}-{match[5]} at 0xffffffff80100000")
 
 
 def vga_text(monitor, directory):

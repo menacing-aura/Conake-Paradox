@@ -220,7 +220,7 @@ Acceptance gate (debug and release, QEMU):
 
 #### PDX-008H — Address-space hardening + real-hardware checkpoint
 - **Owner:** Hark (assigned by the project owner/manager, 2026-12-04)
-- **Status:** QEMU PORTION APPROVED — address-space design and debug/release QEMU evidence reviewed. Real-hardware portion still REQUIRED before PDX-008H is fully complete. HARDWARE TEST BUILD + CHECKLIST PREPARED (Hark, 2026-12-05): see `docs/hardware-checkpoint.md`; awaiting the physical run by the project owner, then manager review. No hardware result exists yet.
+- **Status:** QEMU PORTION APPROVED — address-space design and debug/release QEMU evidence reviewed. Real-hardware portion still REQUIRED before PDX-008H is fully complete. HARDWARE TEST BUILD + CHECKLIST PREPARED (Hark, 2026-12-05): see `docs/hardware-checkpoint.md`; awaiting the physical run by the project owner, then manager review. FIRST HARDWARE RUN (owner report, 2026-12-05, release image from `dce8e2b`): Intel Core i5-2520M laptop, BIOS/CSM, "Bare metal (no hypervisor bit)", 8074 MiB usable, checkpoints 1-9 reached, init PID 1, shell PID 5, `paradox>` prompt. Shell checklist, Ctrl+C, reboot and shutdown results + results form still pending; not yet a full PASS.
 - **Branch:** `agent/hark/pdx-008h-address-space-hardening`
 - **Base:** `dev/paradox-kernel-current` @ `1e47ed139c2fe9f9bc5fd478470429246101fcce` (PDX-008 integrated)
 
@@ -239,6 +239,21 @@ Acceptance gate:
 - QEMU debug/release pass
 - real-hardware smoke reaches kernel entry, interrupts, memory, scheduler, init and shell OR records the first verified hardware blocker with diagnostics
 - no PDX-009 storage/filesystem work is added
+
+#### PDX-008HH — Fully higher-half kernel
+- **Owner:** Hark (assigned by the manager, 2026-12-05)
+- **Status:** QEMU PORTION IMPLEMENTED — awaiting manager review. Real-hardware re-test on the PDX-008H laptop (i5-2520M) REQUIRED. Not merged.
+- **Branch:** `agent/hark/pdx-008hh-higher-half-kernel`
+- **Base:** `agent/hark/pdx-008h-address-space-hardening` @ `dce8e2b` (PDX-008H is not in dev yet)
+
+Goal:
+- link the kernel at 0xffffffff80000000 (top 2 GiB) instead of executing at 0x100000
+- new boot trampoline mapping both the load address and the high address
+- remove the remaining low kernel-image mapping (kernel lower half empty)
+- preserve the physical direct map, W^X and Ring 3 isolation
+- full regression suite, then the same real machine
+
+Next after PDX-008HH: PDX-008M (MAXPHYADDR, >4 GiB allocator, PAT), then integrate PDX-009, then Codex PDX-010.
 
 #### PDX-009 — Storage + block-device foundation
 - **Status:** MAY DEVELOP IN PARALLEL ON A SEPARATE BRANCH; DO NOT INTEGRATE UNTIL PDX-008H REAL-HARDWARE CHECKPOINT PASSES
@@ -863,6 +878,41 @@ Must be tested on real hardware (next step, sacrificial BIOS/CSM x86_64 box):
 Recommended next step: manager review of
   agent/hark/pdx-008h-address-space-hardening; then the real-hardware smoke.
   PDX-009 stays blocked.
+```
+
+```text
+Milestone: PDX-008HH — Fully higher-half kernel (QEMU portion)
+Branch: agent/hark/pdx-008hh-higher-half-kernel
+  (from agent/hark/pdx-008h-address-space-hardening @ dce8e2b)
+Implemented (design: docs/memory.md "Higher-half kernel (PDX-008HH)"):
+- linker.ld: KERNEL_VMA = 0xffffffff80000000; only .boot (MB2 header,
+  32-bit trampoline, boot GDT) linked at physical 1 MiB; .text/.rodata/
+  .data/.bss at KERNEL_VMA + phys with AT() load addresses (GRUB loads by
+  p_paddr; entry 0x100018 stays low). -C code-model=kernel.
+- boot.s: uses linker *_phys symbols with paging off; maps phys 0..1 GiB
+  twice from one P2 (identity P4[0]->P3low[0], high P4[511]->P3high[510]);
+  4 boot page-table frames; movabs to higher-half stack and _start.
+- KernelLayout now physical (kernel_phys()); kspace maps image frame P at
+  KERNEL_VMA+P in P4[511], skips bootstrap slot 511 when sharing, leaves the
+  kernel lower half empty; reclaims 16 KiB of boot tables.
+- User address spaces copy only P4[256..511] (slot 0 no longer copied).
+- vm::map_page/unmap_page also refuse >= KERNEL_VMA.
+- Fixed a rare scheduler self-test race: idle now reclaims the boot stack
+  with interrupts off (seen once: frame count changed under the lifecycle
+  check).
+- Tests updated: address-space test (lower half empty, image slot 511,
+  16 KiB / 4 frames), memory test (kernel at KERNEL_VMA pre-harden),
+  user-fault S reads 0xffffffff80100000 (#PF 0x5), utest attack 16 cases
+  (adds old-image read of 0x100000; kernel-read now the high image),
+  bad-pointer adds the high image.
+Verified: fmt, clippy (debug/release, all features), full suite debug +
+  release SUITE fail=0 in QEMU (incl. 128 MiB/2 GiB/5 GiB, bare-metal power
+  path, identity-fault).
+Real hardware: NOT tested. Hardware ISOs prepared for the PDX-008H laptop.
+Not done / out of scope: MAXPHYADDR, >4 GiB allocation, PAT (PDX-008M);
+  1 GiB still the only early identity window; no storage work.
+Recommended next step: owner boots the PDX-008HH hardware ISO on the same
+  i5-2520M laptop with docs/hardware-checkpoint.md; then manager review.
 ```
 
 ### Coordination rules

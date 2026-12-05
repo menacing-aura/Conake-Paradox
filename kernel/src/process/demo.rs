@@ -128,7 +128,11 @@ fn mapping_checks() {
     if matches!(process.translate(GUARD_BASE), Translation::Mapped { .. }) {
         panic!("process test failed: guard page mapped");
     }
-    for address in [0x100000, 0xb8000] {
+    for address in [
+        0x100000,
+        0xb8000,
+        crate::arch::x86_64::KERNEL_VMA + 0x100000,
+    ] {
         if let Translation::Mapped { flags, .. } = process.translate(address) {
             if flags.contains(PageFlags::USER) {
                 panic!("process test failed: supervisor/legacy mapping exposed");
@@ -145,7 +149,9 @@ fn fault_code(kind: u8) -> Vec<u8> {
     let mut code = Vec::new();
     match kind {
         b'S' => {
-            code.extend_from_slice(&[0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x10, 0x00]);
+            // mov rax, [0xffffffff80100000] (disp32 0x80100000, sign-extended):
+            // the higher-half kernel image, present but supervisor-only.
+            code.extend_from_slice(&[0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x10, 0x80]);
         }
         b'L' => {
             code.extend_from_slice(&[0x48, 0x8b, 0x04, 0x25, 0x00, 0x80, 0x0b, 0x00]);

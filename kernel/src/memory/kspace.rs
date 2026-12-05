@@ -5,16 +5,16 @@
 //!
 //! | Range | Mapping |
 //! |---|---|
-//! | `0x100000..image end` (P4 slot 0) | the kernel image at its link address, 4 KiB pages: boot header/trampoline R+NX, text R+X, rodata R+NX, data/bss R+W+NX; bootstrap page tables left unmapped |
+//! | `KERNEL_VMA + 0x100000..image end` (P4 slot 511) | the kernel image at its higher-half link address (PDX-008HH), 4 KiB pages: boot header/trampoline R+NX, text R+X, rodata R+NX, data/bss R+W+NX; bootstrap page tables left unmapped |
 //! | `DIRECT_MAP_BASE + P` (P4 slot 256) | direct map of RAM-type regions only (usable, ACPI reclaimable, kernel, boot), R+W+NX, 2 MiB pages where a whole block is RAM, 4 KiB at edges; the kernel's text/rodata frames are aliased read-only |
 //! | `VGA_WINDOW` (P4 slot 384) | the VGA text page 0xB8000, R+W+NX, uncached |
 //! | slots 384+ (scratch, heap, kernel stacks) | the existing higher-half subtrees, shared unchanged |
 //!
-//! Nothing else is mapped below the image: page 0, legacy low memory, VGA's
-//! identity address and the rest of the old 0..1 GiB window now fault.
-//! Every mapping is supervisor-only. The image stays at its 1 MiB link
-//! address because relinking the kernel to the higher half needs a new boot
-//! trampoline (documented as remaining work in docs/memory.md).
+//! The kernel root maps nothing in the lower half (P4 slot 0 is empty): page
+//! 0, legacy low memory, VGA's identity address, the old 1 MiB image address
+//! and the rest of the old 0..1 GiB window all fault. Every mapping is
+//! supervisor-only. The low `.boot` trampoline's pages are only reachable
+//! through the image's higher-half alias (R+NX).
 //!
 //! After the switch the bootstrap page tables and (when it lies outside the
 //! image) the Multiboot2 information are returned to the frame allocator.
@@ -28,7 +28,7 @@ use super::frame::FRAME_SIZE;
 use super::map::RegionKind;
 use super::vm::{MapError, PageFlags, Translation, PAGE_SIZE};
 use super::{set_phys_window, FRAMES};
-use crate::arch::x86_64::{self as arch, paging};
+use crate::arch::x86_64::{self as arch, paging, KERNEL_VMA};
 use crate::serial::{self, Serial};
 
 /// Higher-half direct map of physical memory (P4 slot 256).
@@ -38,6 +38,8 @@ pub const DIRECT_MAP_MAX: u64 = 512 << 30;
 /// Uncached VGA text window (P4 slot 384, away from the memory self-test page).
 pub const VGA_WINDOW: u64 = 0xffff_c000_4000_0000;
 const LARGE: u64 = 2 << 20;
+/// P4 slot of the kernel image window (KERNEL_VMA).
+const IMAGE_SLOT: usize = 511;
 
 static DIRECT_LIMIT: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -98,8 +100,8 @@ pub fn harden() -> Result<(), HardenError> {
             } else {
                 PageFlags::WRITABLE
             };
-            // SAFETY: `root` is unpublished; the image is identity-loaded.
-            unsafe { paging::map_4k_into(root, page, page, flags) }?;
+            // SAFETY: `root` is unpublished; `page` is a loaded image frame.
+            unsafe { paging::map_4k_into(root, KERNEL_VMA + page, page, flags) }?;
             STATS[IMAGE_PAGES].fetch_add(1, Ordering::Relaxed);
         }
         page += PAGE_SIZE;
@@ -156,8 +158,10 @@ pub fn harden() -> Result<(), HardenError> {
         limit = limit.max(end);
     }
 
-    // 3. Shared higher-half subtrees (scratch, heap, kernel stacks).
-    for index in 256..512 {
+    // 3. Shared higher-half subtrees (scratch, heap, kernel stacks). Slot 511
+    // of the bootstrap root is the trampoline's 2 MiB KERNEL_VMA alias; the
+    // new root replaced it with the per-section image mapping above.
+    for index in 256..IMAGE_SLOT {
         let entry = paging::p4_entry(old_root, index);
         if entry & 1 == 0 {
             continue;
@@ -185,8 +189,9 @@ pub fn harden() -> Result<(), HardenError> {
     let enabled = arch::disable_interrupts_saved();
     {
         let _tables = super::vm::lock_page_tables();
-        // SAFETY: the new root maps this code, the boot stack, the
-        // GDT/IDT/TSS (image data), the heap and every page table.
+        // SAFETY: the new root maps this code, the boot stack and the
+        // GDT/IDT/TSS at the same higher-half addresses (image slot 511),
+        // the heap and every page table.
         unsafe { paging::activate_kernel_root(root) };
         set_phys_window(DIRECT_MAP_BASE, limit);
         crate::vga::set_base(VGA_WINDOW);
@@ -215,10 +220,11 @@ pub fn harden() -> Result<(), HardenError> {
 
     let _ = writeln!(
         Serial,
-        "[paradox] address space: kernel root {root:#x}; direct map {DIRECT_MAP_BASE:#x} for RAM below {} MiB ({} x 2 MiB, {} x 4 KiB); image {image_start:#x}-{image_end:#x} ({} pages); VGA window {VGA_WINDOW:#x}",
+        "[paradox] address space: kernel root {root:#x}; direct map {DIRECT_MAP_BASE:#x} for RAM below {} MiB ({} x 2 MiB, {} x 4 KiB); image phys {image_start:#x}-{image_end:#x} at {:#x} ({} pages); lower half empty; VGA window {VGA_WINDOW:#x}",
         limit >> 20,
         STATS[LARGE_PAGES].load(Ordering::Relaxed),
         STATS[SMALL_PAGES].load(Ordering::Relaxed),
+        KERNEL_VMA + image_start,
         STATS[IMAGE_PAGES].load(Ordering::Relaxed),
     );
     let _ = writeln!(
@@ -240,7 +246,7 @@ pub fn reclaim_boot_stack() -> usize {
         while page < top {
             // SAFETY: nothing runs on or references the bootstrap stack any
             // more; the kernel root is active (idle runs on it).
-            let _ = unsafe { paging::unmap_4k(page) };
+            let _ = unsafe { paging::unmap_4k(KERNEL_VMA + page) };
             page += PAGE_SIZE;
         }
     }
@@ -283,7 +289,7 @@ pub fn selftest() {
     let layout = arch::kernel_layout();
     let (image_start, image_end) = layout.image;
 
-    // Low memory: only the kernel image remains.
+    // Lower half: nothing at all, not even the old 1 MiB image address.
     for address in [
         0,
         0x1000,
@@ -291,20 +297,27 @@ pub fn selftest() {
         0x9_f000,
         0xb_8000,
         0xf_f000,
+        image_start,
+        layout.text_start,
         image_end,
         0x0200_0000,
         0x3fff_f000,
     ] {
-        if address >= image_start && address < image_end {
-            continue;
-        }
         check(
             flags_of(address).is_none(),
             "old identity address still mapped",
         );
     }
-    let (small, huge, user) = paging::audit_p4_slot(paging::kernel_root_phys(), 0);
-    check(huge == 0 && user == 0, "slot 0 has huge or user mappings");
+    let kernel_root = paging::kernel_root_phys();
+    check(
+        (0..256).all(|index| paging::p4_entry(kernel_root, index) & 1 == 0),
+        "kernel root maps something in the lower half",
+    );
+    let (small, huge, user) = paging::audit_p4_slot(kernel_root, IMAGE_SLOT);
+    check(
+        huge == 0 && user == 0,
+        "image slot has huge or user mappings",
+    );
     let (pt_start, pt_end) = layout.boot_page_tables;
     let (stack_bottom, stack_top) = layout.boot_stack;
     let mut expected = (image_end - image_start - (pt_end - pt_start)) / PAGE_SIZE;
@@ -313,18 +326,19 @@ pub fn selftest() {
     }
     check(
         small as u64 == expected,
-        "slot 0 holds more than the kernel image",
+        "image slot holds more than the kernel image",
     );
     let _ = writeln!(
         Serial,
-        "[paradox] address space test: low memory: only the kernel image ({small} pages, supervisor) remains below 1 GiB: PASS"
+        "[paradox] address space test: lower half empty (no identity or low image mapping); image slot {IMAGE_SLOT}: {small} supervisor pages at {:#x}: PASS",
+        KERNEL_VMA + image_start
     );
 
     // Image permissions (W^X).
-    let text = flags_of(layout.text_start).unwrap_or(PageFlags::WRITABLE);
-    let rodata = flags_of(layout.rodata_start).unwrap_or(PageFlags::WRITABLE);
-    let data = flags_of(layout.writable_start).unwrap_or(PageFlags::EXECUTABLE);
-    let boot = flags_of(image_start).unwrap_or(PageFlags::WRITABLE);
+    let text = flags_of(KERNEL_VMA + layout.text_start).unwrap_or(PageFlags::WRITABLE);
+    let rodata = flags_of(KERNEL_VMA + layout.rodata_start).unwrap_or(PageFlags::WRITABLE);
+    let data = flags_of(KERNEL_VMA + layout.writable_start).unwrap_or(PageFlags::EXECUTABLE);
+    let boot = flags_of(KERNEL_VMA + image_start).unwrap_or(PageFlags::WRITABLE);
     check(
         text.contains(PageFlags::EXECUTABLE) && !text.contains(PageFlags::WRITABLE),
         "text not R+X",
@@ -346,7 +360,7 @@ pub fn selftest() {
         "image page is user-accessible",
     );
     check(
-        flags_of(pt_start).is_none(),
+        flags_of(KERNEL_VMA + pt_start).is_none(),
         "boot page tables still mapped",
     );
     let _ = writeln!(
@@ -404,7 +418,7 @@ pub fn selftest() {
         "VGA window",
     );
     let (tables, info, _) = reclaimed();
-    check(tables == 3, "boot page tables not reclaimed");
+    check(tables == 4, "boot page tables not reclaimed");
     let _ = writeln!(
         Serial,
         "[paradox] address space test: VGA window, reclaimed {} boot page-table frames and {info} boot-info frames: PASS",

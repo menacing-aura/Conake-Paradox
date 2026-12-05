@@ -5,8 +5,13 @@
 # Multiboot2 boot information structure.
 #
 # This stub: verifies the Multiboot2 magic, verifies CPU long-mode support,
-# identity-maps the first 1 GiB with 2 MiB pages, enables PAE + long mode +
-# paging, loads a minimal 64-bit GDT and jumps to the Rust kernel `_start()`.
+# maps the first 1 GiB of physical memory twice with 2 MiB pages (identity,
+# for this stub and early physical access, and at KERNEL_VMA =
+# 0xffffffff80000000, where the kernel is linked: PDX-008HH), enables PAE +
+# long mode + paging, loads a minimal 64-bit GDT and jumps to the
+# higher-half Rust kernel `_start()`. Only this stub is linked low; it uses
+# the linker's *_phys symbols because paging is off while it runs. The
+# kernel's address-space switch (memory/kspace.rs) drops the identity half.
 # The bootloader is only used to load this ELF; everything after this entry
 # point is owned by Paradox.
 
@@ -39,11 +44,11 @@ mb2_header_end:
 _paradox_boot32:
     cli
     cld
-    movl $boot_stack_top, %esp
+    movl $paradox_boot_stack_top_phys, %esp
 
     # Save boot handoff values for later kernel milestones (PDX-004 memory map).
-    movl %eax, paradox_mb2_magic
-    movl %ebx, paradox_mb2_info
+    movl %eax, paradox_mb2_magic_phys
+    movl %ebx, paradox_mb2_info_phys
 
     cmpl $MB2_BOOT_MAGIC, %eax
     jne .Lerr_no_mb2
@@ -58,27 +63,33 @@ _paradox_boot32:
     testl $(1 << 29), %edx
     jz .Lerr_no_lm
 
-    # P4[0] -> P3, P3[0] -> P2 (present | writable)
-    movl $boot_p3, %eax
+    # P4[0] -> P3 low, P3 low[0] -> P2         (identity 0..1 GiB)
+    # P4[511] -> P3 high, P3 high[510] -> P2   (0xffffffff80000000.. -> 0..1 GiB)
+    # (present | writable)
+    movl $paradox_boot_p3_low_phys, %eax
     orl $0x3, %eax
-    movl %eax, boot_p4
-    movl $boot_p2, %eax
+    movl %eax, paradox_boot_p4_phys
+    movl $paradox_boot_p3_high_phys, %eax
     orl $0x3, %eax
-    movl %eax, boot_p3
+    movl %eax, paradox_boot_p4_phys + 511 * 8
+    movl $paradox_boot_p2_phys, %eax
+    orl $0x3, %eax
+    movl %eax, paradox_boot_p3_low_phys
+    movl %eax, paradox_boot_p3_high_phys + 510 * 8
 
-    # P2[i] = i * 2 MiB | present | writable | huge  (identity map 0..1 GiB)
+    # P2[i] = i * 2 MiB | present | writable | huge
     xorl %ecx, %ecx
 1:
     movl %ecx, %eax
     shll $21, %eax
     orl $0x83, %eax
-    movl %eax, boot_p2(,%ecx,8)
-    movl $0, boot_p2+4(,%ecx,8)
+    movl %eax, paradox_boot_p2_phys(,%ecx,8)
+    movl $0, paradox_boot_p2_phys+4(,%ecx,8)
     incl %ecx
     cmpl $512, %ecx
     jne 1b
 
-    movl $boot_p4, %eax
+    movl $paradox_boot_p4_phys, %eax
     movl %eax, %cr3
 
     movl %cr4, %eax
@@ -126,9 +137,11 @@ long_mode_entry:
     movw %ax, %fs
     movw %ax, %gs
     movw %ax, %ss
+    # Leave the identity half: higher-half stack, then the higher-half kernel.
     movabsq $boot_stack_top, %rsp
     xorq %rbp, %rbp
-    call _start
+    movabsq $_start, %rax
+    call *%rax
 3:
     cli
     hlt
@@ -166,7 +179,9 @@ paradox_mb2_info:
 paradox_boot_page_tables_start:
 boot_p4:
     .skip 4096
-boot_p3:
+boot_p3_low:
+    .skip 4096
+boot_p3_high:
     .skip 4096
 boot_p2:
     .skip 4096

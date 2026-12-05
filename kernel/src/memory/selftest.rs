@@ -293,6 +293,23 @@ fn check_drain_and_restore() -> usize {
     drained
 }
 
+/// A higher-half kernel address on the bootstrap's 2 MiB KERNEL_VMA alias.
+fn kernel_mapped(address: u64, name: &str) {
+    match vm::translate(address) {
+        Translation::Mapped { phys, size, .. } => {
+            check!(
+                phys == arch::kernel_phys(address),
+                "{name} {address:#x} maps to {phys:#x}"
+            );
+            check!(
+                size == PageSize::Size2M,
+                "{name} not on a bootstrap 2 MiB page"
+            );
+        }
+        Translation::NotMapped => panic!("memory test failed: {name} {address:#x} unmapped"),
+    }
+}
+
 fn identity_mapped(address: u64, name: &str) {
     match vm::translate(address) {
         Translation::Mapped { phys, size, .. } => {
@@ -333,15 +350,15 @@ fn read_virt(virt: u64, index: usize) -> u64 {
 fn check_virtual_memory() -> usize {
     let layout = arch::kernel_layout();
     let stack_probe = 0u64;
-    identity_mapped(layout.entry, "kernel _start");
+    kernel_mapped(layout.entry, "kernel _start");
     identity_mapped(0xb_8000, "VGA buffer");
-    identity_mapped(
+    kernel_mapped(
         &raw const stack_probe as u64 & !(FRAME_SIZE - 1),
         "current stack",
     );
     identity_mapped(layout.boot_page_tables.0, "boot page tables");
     report(format_args!(
-        "translate: kernel, VGA, stack and boot page tables identity-mapped (2 MiB)"
+        "translate: kernel and stack at KERNEL_VMA, VGA and boot page tables identity-mapped (2 MiB)"
     ));
 
     let some_frame = PhysFrame::from_start(0x20_0000).expect("aligned");

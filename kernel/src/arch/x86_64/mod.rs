@@ -30,9 +30,21 @@ extern "C" {
     static __paradox_writable_start: u8;
 }
 
-/// Physical ranges of the loaded kernel and its bootstrap state. The kernel
-/// is linked and loaded at the same address (1 MiB, identity-mapped), so these
-/// symbol addresses are physical addresses.
+/// Base of the kernel's link window (PDX-008HH): kernel virtual address =
+/// physical address + `KERNEL_VMA` for everything except the low `.boot`
+/// trampoline. The top 2 GiB (P4 slot 511, P3 slots 510-511), x86_64
+/// kernel code model.
+pub const KERNEL_VMA: u64 = 0xffff_ffff_8000_0000;
+
+/// Physical address of a higher-half kernel symbol.
+pub const fn kernel_phys(virt: u64) -> u64 {
+    virt - KERNEL_VMA
+}
+
+/// Physical ranges of the loaded kernel and its bootstrap state (loaded at
+/// 1 MiB). All fields are physical addresses except `entry`, which is
+/// `_start`'s higher-half virtual address. The kernel's virtual address for
+/// a physical image address `p` is `p + KERNEL_VMA`.
 #[derive(Clone, Copy, Debug)]
 pub struct KernelLayout {
     pub image: (u64, u64),
@@ -48,21 +60,22 @@ pub struct KernelLayout {
 
 pub fn kernel_layout() -> KernelLayout {
     KernelLayout {
+        // `__paradox_kernel_start` is in the low `.boot` section: physical.
         image: (
             (&raw const __paradox_kernel_start) as u64,
-            (&raw const __paradox_kernel_end) as u64,
+            kernel_phys((&raw const __paradox_kernel_end) as u64),
         ),
         boot_page_tables: (
-            (&raw const paradox_boot_page_tables_start) as u64,
-            (&raw const paradox_boot_page_tables_end) as u64,
+            kernel_phys((&raw const paradox_boot_page_tables_start) as u64),
+            kernel_phys((&raw const paradox_boot_page_tables_end) as u64),
         ),
         boot_stack: (
-            (&raw const paradox_boot_stack_bottom) as u64,
-            (&raw const paradox_boot_stack_top) as u64,
+            kernel_phys((&raw const paradox_boot_stack_bottom) as u64),
+            kernel_phys((&raw const paradox_boot_stack_top) as u64),
         ),
-        text_start: (&raw const __paradox_text_start) as u64,
-        rodata_start: (&raw const __paradox_rodata_start) as u64,
-        writable_start: (&raw const __paradox_writable_start) as u64,
+        text_start: kernel_phys((&raw const __paradox_text_start) as u64),
+        rodata_start: kernel_phys((&raw const __paradox_rodata_start) as u64),
+        writable_start: kernel_phys((&raw const __paradox_writable_start) as u64),
         entry: crate::_start as *const () as u64,
     }
 }

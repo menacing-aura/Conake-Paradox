@@ -128,8 +128,12 @@ pub(crate) fn lock_page_tables() -> crate::sync::IrqLockGuard<'static, ()> {
     PAGE_TABLE_LOCK.lock()
 }
 
+/// The kernel image's link window (PDX-008HH): code, data, stacks of the boot
+/// path. Only `kspace` edits it, under the page-table lock.
+pub const KERNEL_IMAGE_WINDOW: u64 = crate::arch::x86_64::KERNEL_VMA;
+
 fn in_protected_range(virt: u64) -> bool {
-    virt < BOOTSTRAP_IDENTITY_END
+    !(BOOTSTRAP_IDENTITY_END..KERNEL_IMAGE_WINDOW).contains(&virt)
 }
 
 /// Map one 4 KiB page `virt` -> `frame` in the active address space.

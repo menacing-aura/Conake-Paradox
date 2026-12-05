@@ -79,7 +79,8 @@ Cargo build script does.
 
 All of it lives in P4 slot 1, private to the process (PDX-007 design). The
 shared kernel slots stay supervisor-only, so user code faults on kernel
-image, direct-map and retired identity addresses (`utest attack` proves it).
+image (higher half and old low address), direct-map and retired identity
+addresses (`utest attack` proves it).
 
 ## Processes
 
@@ -180,7 +181,8 @@ reboot through init.
 - No signals beyond kill; Ctrl+C kills rather than notifies.
 - COM2 and VGA output hold an `IrqLock` per 128-byte chunk.
 - PDX-008H retired the identity window: a userspace null-pointer fault now
-  reports `error=0x4` (not present). Only the supervisor-only kernel image
-  remains in low memory (docs/memory.md).
+  reports `error=0x4` (not present). Since PDX-008HH nothing kernel-owned
+  remains in the lower half: the image lives at 0xffffffff80100000,
+  supervisor-only (docs/memory.md).
 - New top-level kernel mappings created after a process exists would not
   appear in that process's root (kernel P4 entries are copied at creation).

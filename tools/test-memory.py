@@ -36,7 +36,7 @@ NORMAL_MARKERS = [
     r"memory test: free \+ reuse: PASS .*",
     r"memory test: invalid frees rejected: .*double free",
     r"memory test: drain: \d+ frames allocated, none protected, exhaustion returns None, all restored",
-    r"memory test: translate: kernel, VGA, stack and boot page tables identity-mapped \(2 MiB\)",
+    r"memory test: translate: kernel and stack at KERNEL_VMA, VGA and boot page tables identity-mapped \(2 MiB\)",
     r"memory test: guards: .* all rejected",
     rf"memory test: map {SCRATCH} -> 0x[0-9a-f]+ \(4 KiB, RW, NX, supervisor\): data visible both ways",
     r"memory test: overwrite refused; explicit replace -> 0x[0-9a-f]+ visible immediately \(TLB invalidated\)",
