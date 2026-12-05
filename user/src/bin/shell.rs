@@ -17,7 +17,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use libparadox::abi::{
-    errno, exit_kind, handle, name_str, power, proc_state, thread_state, tty, ProcInfo, ThreadInfo,
+    errno, exit_kind, handle, name_str, power, proc_state, storage_flags, thread_state, tty,
+    ProcInfo, ThreadInfo,
 };
 use libparadox::process::{self, Command};
 use libparadox::time::Duration;
@@ -247,6 +248,7 @@ impl Shell {
                 0
             }
             "mem" => mem(),
+            "diskinfo" => diskinfo(),
             "ps" => ps(),
             "threads" => threads(),
             "sleep" => sleep(args),
@@ -509,7 +511,7 @@ fn push_number(text: &mut String, value: u64) {
 fn help() -> u64 {
     println!("Builtins:");
     println!("  help echo clear version uname [-a] about pid tid uptime");
-    println!("  mem ps threads sleep N[ms|s] history programs kill PID");
+    println!("  mem diskinfo ps threads sleep N[ms|s] history programs kill PID");
     println!("  run PROGRAM [ARGS]  exit [N]  shutdown  reboot  crash-test");
     if cfg!(debug_assertions) {
         println!("  panic-test (debug builds)");
@@ -554,6 +556,45 @@ fn mem() -> u64 {
             eprintln!("mem: {}", errno::name(error));
             1
         }
+    }
+}
+
+fn diskinfo() -> u64 {
+    // The boot-time registry assigns consecutive indices. ENODEV marks its end.
+    let mut index = 0;
+    loop {
+        let info = match sys::storage_info(index) {
+            Ok(info) => info,
+            Err(errno::ENODEV) => {
+                if index == 0 {
+                    println!("No block devices detected.");
+                }
+                return 0;
+            }
+            Err(error) => {
+                eprintln!("diskinfo: {}", errno::name(error));
+                return 1;
+            }
+        };
+        let model = match name_str(&info.model) {
+            "" => "unknown model",
+            name => name,
+        };
+        let access = if info.flags & storage_flags::READ_ONLY == 0 {
+            "read-write"
+        } else {
+            "read-only"
+        };
+        let flush = if info.flags & storage_flags::FLUSH != 0 {
+            "flush supported"
+        } else {
+            "flush unavailable"
+        };
+        println!(
+            "Disk {index} ({model}), {} blocks x {} bytes, {access}, {flush}",
+            info.block_count, info.block_size
+        );
+        index += 1;
     }
 }
 

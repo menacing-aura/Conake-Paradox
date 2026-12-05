@@ -15,6 +15,8 @@ test-heap-oom = []
 test-stack-overflow = []
 # PDX-008H: read an address the retired bootstrap identity map covered (expects #PF).
 test-identity-access = []
+# PDX-009: run read/write tests only on the generated disposable IDE fixture.
+test-storage = []
 
 [dependencies]
 paradox-abi = { path = "../abi" }

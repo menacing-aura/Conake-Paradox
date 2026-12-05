@@ -7,6 +7,7 @@
 //!   utest isolation     two concurrent processes, same VA, private data
 //!   utest attack        malicious actions, each in its own child
 //!   utest spawnloop N   launch `hello` N times; frames must return to baseline
+//!   utest diskinfo      check metadata output, invalid indices and user buffers
 //!   utest do KIND       perform one malicious action (used by `attack`)
 
 #![no_std]
@@ -15,7 +16,7 @@
 use core::arch::asm;
 use core::ptr;
 
-use libparadox::abi::{errno, exit_kind, nr, power};
+use libparadox::abi::{errno, exit_kind, nr, power, StorageInfo};
 use libparadox::process::{self, Command};
 use libparadox::{eprintln, println, sys};
 
@@ -43,9 +44,10 @@ fn main() -> i32 {
         Some("isolate") => isolate(parse(args.next(), 0)),
         Some("attack") => attack(),
         Some("spawnloop") => spawnloop(parse(args.next(), 10)),
+        Some("diskinfo") => diskinfo(),
         Some("do") => action(args.next().unwrap_or("")),
         _ => {
-            eprintln!("usage: utest exit N|crash|panic|spin|isolation|attack|spawnloop N");
+            eprintln!("usage: utest exit N|crash|panic|spin|isolation|attack|spawnloop N|diskinfo");
             2
         }
     }
@@ -281,6 +283,65 @@ fn expect_error(result: i64, errno: i64) -> i32 {
     } else {
         1
     }
+}
+
+fn diskinfo() -> i32 {
+    let first = sys::storage_info(0);
+    let permissions_ok = match first {
+        Ok(info) => info.block_count > 0 && info.block_size > 0 && storage_bad_outputs(),
+        Err(errno::ENODEV) => sys::raw(nr::STORAGE_INFO, 0, 0, 0) == -errno::ENODEV,
+        Err(_) => false,
+    };
+    let before = sys::meminfo();
+    let mut marker = StorageInfo {
+        block_count: 7,
+        ..StorageInfo::default()
+    };
+    let output = &mut marker as *mut StorageInfo as u64;
+    let repeated = (0..32).all(|_| {
+        sys::storage_info(0) == first
+            && sys::raw(nr::STORAGE_INFO, u64::MAX, output, 0) == -errno::ENODEV
+            && (first.is_err() || sys::raw(nr::STORAGE_INFO, 0, 0, 0) == -errno::EFAULT)
+    });
+    let after = sys::meminfo();
+    let leak_free = matches!((before, after), (Ok(a), Ok(b))
+        if a.free_frames == b.free_frames
+            && a.kernel_heap_used == b.kernel_heap_used
+            && a.process_pages == b.process_pages);
+    let pass = permissions_ok && repeated && leak_free && marker.block_count == 7;
+    println!(
+        "utest diskinfo: metadata boundary: {}",
+        if pass { "PASS" } else { "FAIL" }
+    );
+    i32::from(!pass)
+}
+
+fn storage_bad_outputs() -> bool {
+    // Add one page for a canary just before the first unmapped heap page.
+    let Ok(start) = sys::brk(0) else {
+        return false;
+    };
+    let end = start + 4096;
+    if sys::brk(end) != Ok(end) {
+        return false;
+    }
+    let edge = (end - 8) as *mut u64;
+    const CANARY: u64 = 0x5a4b_3c2d_1e0f_7896;
+    // SAFETY: BRK just mapped this aligned word in the caller's own heap.
+    unsafe { edge.write_volatile(CANARY) };
+    let bad = [
+        0,
+        0x10_0000,
+        u64::MAX - 4,
+        main as *const () as u64,
+        edge as u64,
+    ];
+    let rejected = bad
+        .into_iter()
+        .all(|address| sys::raw(nr::STORAGE_INFO, 0, address, 0) == -errno::EFAULT);
+    // SAFETY: the canary remains in the caller's mapped heap page. It
+    // must be intact even though the first bytes of the output would fit.
+    rejected && (unsafe { edge.read_volatile() }) == CANARY
 }
 
 fn bad_pointers() -> i32 {

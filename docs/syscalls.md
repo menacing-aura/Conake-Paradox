@@ -4,7 +4,8 @@ Status: implemented and tested in QEMU. v1 (PDX-007) calls are unchanged;
 PDX-008 adds calls 5..22 and `VERSION` reported `2`. PDX-008M appends
 physical-memory totals to `MemInfo` (discovered/managed RAM, free frames per
 zone, highest managed MiB, MAXPHYADDR; sizes only, no addresses) and
-`VERSION` now reports `3`; no call changes number or meaning. The single source of
+`VERSION` now reports `3`; no call changes number or meaning. PDX-009 adds
+`STORAGE_INFO` (23) as an additive extension. The single source of
 truth for numbers, structures and limits is `abi/src/lib.rs` (`paradox-abi`),
 used by both the kernel and `libparadox`.
 
@@ -21,7 +22,7 @@ used by both the kernel and `libparadox`.
 
 | Nr | Name | Arguments | Result |
 |---:|---|---|---|
-| 0 | `VERSION` | - | ABI version (2) |
+| 0 | `VERSION` | - | ABI version (3) |
 | 1 | `DEBUG_WRITE` | ptr, len | v1 COM1 log `[user pid=N] text`; 1..128 printable bytes |
 | 2 | `YIELD` | - | 0 |
 | 3 | `EXIT` | status 0..255 | does not return; `EINVAL` if status > 255 |
@@ -44,19 +45,27 @@ used by both the kernel and `libparadox`.
 | 20 | `SET_FOREGROUND` | pid | 0; needs `TTY_CONTROL` |
 | 21 | `MEMINFO` | `*MemInfo` | 0 |
 | 22 | `DUP` | handle | new handle to the same object |
+| 23 | `STORAGE_INFO` | index, `*StorageInfo` | 0, or `ENODEV` when the index is absent |
 
 Structures (`repr(C)`, no padding): `SpawnRequest`, `ExitInfo`, `ProcInfo`,
-`ThreadInfo`, `SysInfo`, `MemInfo` in `abi/src/lib.rs`. `SpawnRequest`
-names the program (registry name, 1..32 bytes), NUL-separated arguments
+`ThreadInfo`, `SysInfo`, `MemInfo`, `StorageInfo` in `abi/src/lib.rs`.
+`SpawnRequest` names the program (registry name, 1..32 bytes), NUL-separated arguments
 (<= 512 bytes), the parent handles to install as child 0/1/2 (`-1` =
 inherit the same number), and requested privileges (masked by the
 parent's).
+
+`StorageInfo` is a 64-byte record with `u64 block_count`, `u64 block_size`
+(bytes), `u64 flags`, and a 40-byte NUL-padded ASCII model. Flags bit 0 means
+read-only and bit 1 means flush is supported. Indices start at zero and
+enumeration ends at `ENODEV`. The kernel validates the entire writable
+output range before copying the record. All processes can use this call
+to access public device metadata.
 
 ## Errors
 
 `EPERM 1`, `ENOENT 2` (no such program), `ESRCH 3`, `EINTR 4`, `E2BIG 7`,
 `EBADF 9`, `ECHILD 10`, `EAGAIN 11` (resource limit / nonblocking),
-`ENOMEM 12`, `EFAULT 14`, `EINVAL 22`, `EMFILE 24`, `EPIPE 32`,
+`ENOMEM 12`, `EFAULT 14`, `ENODEV 19`, `EINVAL 22`, `EMFILE 24`, `EPIPE 32`,
 `ENAMETOOLONG 36`, `ENOSYS 38` (unknown number), `EPOWER 200` (init only).
 v1 used `-14`, `-22`, `-38` for the same meanings.
 

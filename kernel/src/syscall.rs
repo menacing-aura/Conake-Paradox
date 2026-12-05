@@ -13,8 +13,8 @@ use core::fmt::Write;
 use core::mem::size_of;
 
 use paradox_abi::{
-    errno, fill_name, limits, nr, privilege, thread_state, ExitInfo, MemInfo, ProcInfo,
-    SpawnRequest, SysInfo, ThreadInfo, ABI_VERSION,
+    errno, fill_name, limits, nr, privilege, storage_flags, thread_state, ExitInfo, MemInfo,
+    ProcInfo, SpawnRequest, StorageInfo, SysInfo, ThreadInfo, ABI_VERSION,
 };
 
 use crate::arch::x86_64::InterruptFrame;
@@ -78,6 +78,7 @@ pub(crate) fn dispatch(frame: &mut InterruptFrame) {
         nr::THREAD_LIST => thread_list(&process, a, b),
         nr::SYSINFO => sysinfo(&process, a),
         nr::MEMINFO => meminfo(&process, a),
+        nr::STORAGE_INFO => storage_info(&process, a, b),
         nr::BRK => process.brk(a),
         nr::PIPE => pipe(&process, a),
         nr::POWER => power(&process, a),
@@ -240,6 +241,27 @@ fn write_slice<T: Copy>(process: &Process, address: u64, values: &[T]) -> Result
     process
         .copy_to_user(address, bytes)
         .map_err(|_| errno::EFAULT)
+}
+
+fn storage_info(process: &Process, index: u64, address: u64) -> Result<u64, i64> {
+    let index = usize::try_from(index).map_err(|_| errno::ENODEV)?;
+    let device = crate::storage::info(index).ok_or(errno::ENODEV)?;
+    let mut flags = 0;
+    if device.read_only {
+        flags |= storage_flags::READ_ONLY;
+    }
+    if device.supports_flush {
+        flags |= storage_flags::FLUSH;
+    }
+    let info = StorageInfo {
+        block_count: device.block_count,
+        block_size: device.block_size,
+        flags,
+        model: fill_name(device.model_name()),
+    };
+    // copy_to_user validates every output page before it writes any bytes.
+    write_slice(process, address, &[info])?;
+    Ok(0)
 }
 
 fn spawn(process: &Arc<Process>, request: u64) -> Result<u64, i64> {

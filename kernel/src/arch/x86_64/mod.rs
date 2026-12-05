@@ -1,5 +1,6 @@
 //! x86_64 boot handoff and bootstrap CPU setup.
 
+pub(crate) mod ata;
 pub mod context;
 pub mod cpu;
 mod gdt;
