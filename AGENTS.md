@@ -27,7 +27,7 @@ The long-term target is an independent Paradox kernel, Paradox userspace, Parado
 
 ## Current state
 
-Current kernel version: **v0.0.1**. PDX-003 has passed QEMU verification and awaits project review.
+Current kernel version: **v0.0.1**. PDX-003 is manager-approved in QEMU; PDX-004 memory management is now READY.
 
 The repository currently contains:
 
@@ -83,7 +83,7 @@ Do not add keyboard, memory management, heap, userspace, GUI, Linux, or unrelate
 
 #### PDX-003 — Exceptions, interrupts, timer, and keyboard input
 - **Owner:** Codex
-- **Status:** QEMU VERIFIED — pending project review
+- **Status:** APPROVED — acceptance evidence reviewed; use `dev/paradox-kernel-current` as the integration base
 - **Branch:** `agent/codex/pdx-003-interrupts-keyboard`
 - **Base:** `agent/hark/pdx-002-boot` @ `621f75e94c0c99000bc545d991c9925d53eae1ae`
 
@@ -103,7 +103,7 @@ Acceptance gate:
 
 #### PDX-004 — Physical + virtual memory managers
 - **Owner:** Hark
-- **Status:** BLOCKED ON MANAGER REVIEW of `dev/paradox-kernel-current`
+- **Status:** READY — branch from `dev/paradox-kernel-current` @ `7d8a476251a59a2f8a3e2698e24ffd4a9316d5ef`
 - **Planned branch:** `agent/hark/pdx-004-memory`
 
 Goal:
@@ -627,10 +627,10 @@ Do not weaken memory safety or privilege boundaries merely to make a demo easier
 Default branch: `main`
 
 `dev/paradox-kernel-current` carries the original PDX-002 and PDX-003 commits.
-After manager approval, use the approved commit on this branch as the latest
-development base for new kernel milestone branches. Keep the Hark and Codex
-milestone branches as historical references. The integration branch is pending
-manager review.
+Manager approval is complete. Use commit `7d8a476251a59a2f8a3e2698e24ffd4a9316d5ef`
+as the approved development base for PDX-004 and later kernel milestone branches
+until a newer integration base is approved. Keep the Hark and Codex milestone
+branches as historical references.
 
 Treat `main` as the stable integration branch.
 
