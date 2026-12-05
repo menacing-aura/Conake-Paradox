@@ -59,7 +59,7 @@ Agents should not silently take an item already assigned to another agent.
 
 #### PDX-002 — Bootable QEMU image + debug path
 **Owner:** Hark  
-**Status:** READY  
+**Status:** DONE (tested in QEMU), AWAITING MANAGER REVIEW — see handoff below  
 **Branch:** `agent/hark/pdx-002-boot`
 
 Goal:
@@ -82,7 +82,7 @@ Do not add keyboard, memory management, heap, userspace, GUI, Linux, or unrelate
 
 #### PDX-003 — Exceptions, interrupts, timer, and keyboard input
 **Owner:** Codex  
-**Status:** BLOCKED ON PDX-002  
+**Status:** BLOCKED ON PDX-002 REVIEW (base on `agent/hark/pdx-002-boot` once approved)  
 **Planned branch:** `agent/codex/pdx-003-interrupts-keyboard`
 
 Goal:
@@ -134,6 +134,61 @@ Acceptance gate:
 - out-of-memory behavior fails safely
 - no `std` dependency is introduced
 
+### Handoffs
+
+```text
+Milestone: PDX-002 — Bootable QEMU image + debug path
+Branch: agent/hark/pdx-002-boot (from dev/paradox-kernel-v0.0.1 @ 03169e1)
+Head commit: see `git log -1 agent/hark/pdx-002-boot` (code commit 3ea4d65; this handoff is the commit after it)
+Implemented:
+  - Multiboot2 header + 32->64-bit trampoline (kernel/src/arch/x86_64/boot.s):
+    checks MB2 magic and CPUID long-mode bit, identity-maps 0..1 GiB with 2 MiB
+    pages, enables PAE + EFER.LME + paging, loads a 64-bit GDT, calls _start().
+    On failure prints "PDX ERR: M" (no Multiboot2) or "PDX ERR: L" (no long mode) to VGA.
+  - Bootloader: GRUB 2 (i386-pc, BIOS) via grub-mkrescue, used only as a
+    temporary Multiboot2 loader (boot/grub/grub.cfg). Replaceable.
+  - COM1 16550 serial debug output (kernel/src/serial.rs); panic messages go to serial.
+  - Existing VGA text output preserved unchanged on screen.
+  - Multiboot2 magic + boot-info physical address saved in paradox_mb2_magic /
+    paradox_mb2_info, exposed via arch::x86_64::multiboot2_handoff() (for PDX-004 memory map).
+  - halt_forever() now uses cli; hlt instead of spinning.
+  - Fixed baseline compile error: vga::Color moved in loop (E0382) -> derive(Clone, Copy).
+  - Kernel now linked non-PIE (-C relocation-model=static), entry _paradox_boot32, at 1 MiB.
+Build command:
+  export GRUB_PC_DIR=/usr/lib/grub/i386-pc   # or extracted copy on non-x86 hosts (README)
+  tools/build-image.sh            # and: tools/build-image.sh release
+Run/test command:
+  tools/test-boot.sh              # headless QEMU, COM1 -> file, VGA buffer via monitor pmemsave
+  tools/run-qemu.sh [--headless]  # interactive
+Observed result (Hark sandbox, Debian 13 arm64 host, 2026-12-04):
+  rustc 1.100.1 stable; QEMU 10.0.13 (TCG, -machine pc); GRUB 2.12-9+deb13u4; xorriso 1.5.6
+  cargo build: 0 warnings; cargo clippy: clean; cargo fmt --check: clean
+  grub-file --is-x86-multiboot2: pass; ELF entry 0x100018, MB2 header at file offset 0x1000
+  tools/test-boot.sh: PASS for both debug and release kernels.
+  COM1:
+    [paradox] _start() reached: Paradox Kernel v0.0.1 (x86_64 long mode)
+    [paradox] multiboot2 magic=0x36d76289 info=0x00103598
+    [paradox] VGA text output written
+    [paradox] halting
+  VGA text buffer (0xb8000) rows: "CONAKE PARADOX OS" / "Paradox Kernel v0.0.1" /
+    "Kernel entered successfully." / "Next: boot protocol, interrupts, memory."
+Known limitations:
+  - BIOS boot only (no UEFI); tested in QEMU only, not on real hardware.
+  - Identity map covers only the first 1 GiB; no higher-half kernel.
+  - No IDT yet: any CPU exception triple-faults (QEMU exits due to -no-reboot).
+  - GRUB is a temporary external loader.
+  - Bare `cargo build` works; `cargo test` is not wired up (no_std, no harness).
+Files changed:
+  .cargo/config.toml, Cargo.lock (new), kernel/linker.ld, kernel/src/main.rs,
+  kernel/src/vga.rs, kernel/src/serial.rs (new), kernel/src/arch/ (new),
+  boot/grub/grub.cfg (new), tools/*.sh (new), README.md, AGENTS.md
+Recommended next step:
+  Manager review of this branch, then mark PDX-003 READY for Codex based on
+  agent/hark/pdx-002-boot. PDX-003 should load its own IDT/GDT+TSS in Rust; the
+  boot GDT (null + code at 0x08) is minimal and may be replaced. Use COM1 for
+  exception/key-event output and tools/test-boot.sh as the test pattern.
+```
+
 ### Coordination rules
 
 1. Work from the latest verified predecessor milestone.
@@ -170,14 +225,28 @@ The project manager will review the actual branch before marking the next task R
 .
 ├── .cargo/
 │   └── config.toml
+├── boot/
+│   └── grub/grub.cfg        # temporary Multiboot2 loader config (GRUB)
 ├── kernel/
 │   ├── Cargo.toml
 │   ├── linker.ld
 │   └── src/
+│       ├── arch/
+│       │   ├── mod.rs
+│       │   └── x86_64/
+│       │       ├── boot.s   # Multiboot2 header + 32->64-bit trampoline
+│       │       ├── mod.rs
+│       │       └── port.rs
 │       ├── main.rs
+│       ├── serial.rs
 │       └── vga.rs
+├── tools/
+│   ├── build-image.sh
+│   ├── run-qemu.sh
+│   └── test-boot.sh
 ├── .gitignore
 ├── AGENTS.md
+├── Cargo.lock
 ├── Cargo.toml
 ├── README.md
 └── rust-toolchain.toml
@@ -283,11 +352,12 @@ A milestone counts as complete only when there is a reproducible build/run comma
 
 The current source targets bare-metal x86_64 Rust.
 
-Typical kernel build:
+Kernel build, bootable image, and QEMU test (details in README.md):
 
 ```bash
-rustup target add x86_64-unknown-none
 cargo build
+tools/build-image.sh
+tools/test-boot.sh
 ```
 
 If the build process changes, update both `README.md` and this file when appropriate.
