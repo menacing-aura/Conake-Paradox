@@ -78,8 +78,8 @@ Cargo build script does.
 | `0x9f_ffff_8000 .. 0xa0_0000_0000` | stack, 8 pages R+W NX; the page below stays unmapped |
 
 All of it lives in P4 slot 1, private to the process (PDX-007 design). The
-shared kernel slots stay supervisor-only, so user code faults on kernel and
-identity-mapped addresses (`utest attack` proves it).
+shared kernel slots stay supervisor-only, so user code faults on kernel
+image, direct-map and retired identity addresses (`utest attack` proves it).
 
 ## Processes
 
@@ -162,9 +162,9 @@ process can reach I/O ports (IOPL 0), map physical memory, or change CR3.
 PS/2 keyboard and checks COM2. Highlights: PID 1, ring-3 shell, idle HLT with
 IF=1 while the shell blocks in READ, quoting, `$?`, registry programs,
 pipes, user heap, `utest isolation` (same VA, separate frames), `utest
-attack` (13 malicious actions: kernel read/write, exec stack/heap, write
+attack` (15 malicious actions: kernel read/write, exec stack/heap, write
 code, I/O port, CLI, bad syscall, kernel/unmapped pointers, unprivileged
-shutdown, heap limit, process bomb), crash report, Ctrl+C on a spinning
+shutdown, heap limit, process bomb, direct-map read, retired identity read), crash report, Ctrl+C on a spinning
 program (preemption), line editing and history, `utest spawnloop 20` with
 zero frame and heap leak, no zombies after the session, then shutdown or
 reboot through init.
@@ -179,8 +179,8 @@ reboot through init.
   pipes); `|` joins exactly two programs.
 - No signals beyond kill; Ctrl+C kills rather than notifies.
 - COM2 and VGA output hold an `IrqLock` per 128-byte chunk.
-- Userspace null-pointer faults report `error=0x5` (present, supervisor)
-  because the PDX-002 identity window is still mapped supervisor-only in
-  every address space; removing it is the pending address-space migration.
+- PDX-008H retired the identity window: a userspace null-pointer fault now
+  reports `error=0x4` (not present). Only the supervisor-only kernel image
+  remains in low memory (docs/memory.md).
 - New top-level kernel mappings created after a process exists would not
   appear in that process's root (kernel P4 entries are copied at creation).

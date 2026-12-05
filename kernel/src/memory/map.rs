@@ -232,6 +232,44 @@ impl MemoryMap {
         })
     }
 
+    /// PDX-008H: turn every `kind` region lying inside `[start, end)` into
+    /// `Usable`, then merge equal neighbours. Returns the ranges changed.
+    pub fn reclaim(
+        &mut self,
+        kind: RegionKind,
+        start: u64,
+        end: u64,
+        out: &mut [(u64, u64)],
+    ) -> usize {
+        let mut changed = 0;
+        for region in &mut self.regions[..self.len] {
+            if region.kind == kind
+                && start <= region.start
+                && region.end <= end
+                && changed < out.len()
+            {
+                region.kind = RegionKind::Usable;
+                out[changed] = (region.start, region.end);
+                changed += 1;
+            }
+        }
+        let mut write = 0;
+        for read in 0..self.len {
+            let region = self.regions[read];
+            if write > 0 {
+                let last = &mut self.regions[write - 1];
+                if last.kind == region.kind && last.end == region.start {
+                    last.end = region.end;
+                    continue;
+                }
+            }
+            self.regions[write] = region;
+            write += 1;
+        }
+        self.len = write;
+        changed
+    }
+
     /// Total bytes of regions matching `kind`.
     pub fn bytes_of(&self, kind: RegionKind) -> u64 {
         self.regions()

@@ -27,10 +27,11 @@ The long-term target is an independent Paradox kernel, Paradox userspace, Parado
 
 ## Current state
 
-Current kernel version is **v0.0.1**. PDX-002 through PDX-007 are approved
-and integrated in `dev/paradox-kernel-current` (`f67f4e6`). PDX-008
-(userspace foundation + shell) is done on
-`agent/hark/pdx-008-userspace-foundation` and awaits review.
+Current kernel version is **v0.0.1**. PDX-002 through PDX-008 are approved
+and integrated in `dev/paradox-kernel-current` (`1e47ed1`). PDX-008H
+(address-space hardening) QEMU portion is done on
+`agent/hark/pdx-008h-address-space-hardening` and awaits review; its
+real-hardware portion has not been performed.
 
 The repository currently contains:
 
@@ -46,6 +47,11 @@ The repository currently contains:
 - A preemptive round-robin scheduler with kernel threads on guarded stacks.
 - Ring-3 processes with private address spaces and the INT 0x80 syscall ABI v1
   (PDX-007).
+- Userspace foundation: paradox-init, Paradox Shell, libparadox, ABI v2
+  (PDX-008).
+- Kernel-owned address space: higher-half direct map, kernel image mapped
+  with per-section permissions, bootstrap identity map retired (PDX-008H,
+  QEMU only).
 - A custom linker script.
 - Rust bare-metal target configuration for `x86_64-unknown-none`.
 
@@ -213,9 +219,10 @@ Acceptance gate (debug and release, QEMU):
 - PDX-002 through PDX-007 tests still pass
 
 #### PDX-008H — Address-space hardening + real-hardware checkpoint
-- **Owner:** unassigned
-- **Status:** READY AFTER PDX-008 INTEGRATION
-- **Base:** latest approved `dev/paradox-kernel-current` after PDX-008 integration
+- **Owner:** Hark (assigned by the project owner/manager, 2026-12-04)
+- **Status:** QEMU PORTION DONE — implemented and tested in QEMU (debug + release); awaiting manager review. Real-hardware portion NOT performed. See handoff.
+- **Branch:** `agent/hark/pdx-008h-address-space-hardening`
+- **Base:** `dev/paradox-kernel-current` @ `1e47ed139c2fe9f9bc5fd478470429246101fcce` (PDX-008 integrated)
 
 Goal:
 - replace the temporary low 0..1 GiB bootstrap identity dependency with the planned higher-half/direct-map architecture
@@ -783,6 +790,78 @@ Recommended next step:
   Manager review of agent/hark/pdx-008-userspace-foundation; if approved,
   integrate into dev/paradox-kernel-current. Then PDX-009 (storage). Worth
   scheduling soon: the identity-window removal and a real-hardware checkpoint.
+```
+
+```text
+Milestone: PDX-008H — Address-space hardening (CLOUD/QEMU portion only)
+Branch: agent/hark/pdx-008h-address-space-hardening
+  (from dev/paradox-kernel-current @ 1e47ed1 = approved PDX-008 tip)
+Integration done first: fast-forwarded dev/paradox-kernel-current f67f4e6 ->
+  1e47ed1 (PDX-008 approved tip, PDX-002..008 history preserved), full
+  PDX-002..008 regression passed in debug and release, pushed. main untouched.
+Implemented (design: docs/memory.md "Kernel address space (PDX-008H)"):
+  - memory/kspace.rs: builds a kernel P4 and switches CR3 once, after the
+    memory/heap self-tests, interrupts off:
+      P4[0]   kernel image at its 1 MiB link address, 4 KiB pages:
+              .boot R+NX, .text R+X, .rodata R+NX, .data/.bss R+W+NX;
+              bootstrap page tables not mapped
+      P4[256] direct map 0xffff800000000000 + P of RAM-type regions only,
+              R+W+NX, 2 MiB pages (4 KiB at edges); kernel text/rodata
+              aliased R+NX (no writable alias of code)
+      P4[384] VGA text page at 0xffffc00040000000, R+W+NX, uncached
+      P4[384/416/448] scratch, heap, kernel-stack subtrees shared unchanged
+  - memory::phys_to_virt now uses a runtime window (identity before the
+    switch, direct map after); page tables, frame zeroing, process copies and
+    user address spaces moved with it. vga.rs/console.rs use the VGA window.
+  - Reclaim: 3 bootstrap page-table frames (12 KiB) at the switch; the idle
+    thread moves to a guarded kernel stack and the 64 KiB bootstrap stack is
+    unmapped and returned (16 frames). The Multiboot2 info lies inside the
+    image span under QEMU+GRUB, so it stays (image memory; unused after
+    memory::init). MemoryMap/FrameAllocator gained `reclaim`.
+  - arch: linker symbol __paradox_rodata_start; KernelLayout section starts;
+    switch_stack_and_call; paging helpers for building an unpublished root.
+  - Tests: tools/test-address-space.py (+ --identity-fault image that reads
+    0x30000000 and must #PF); utest attack +2 cases (direct-map read,
+    retired identity read).
+Not redesigned: ring-3 entry, CR3/RSP0 switching, syscall ABI. The kernel is
+  not relinked to the higher half (needs a new trampoline; documented).
+Identity mappings remaining: none in the old sense. The only low mapping is
+  the kernel image itself (0x100000..__paradox_kernel_end minus the bootstrap
+  page tables and stack), supervisor-only, present because the kernel is
+  linked and runs at 1 MiB. Page 0, 0..1 MiB, 0xB8000 and the rest of
+  0..1 GiB are unmapped for kernel and userspace.
+Test-expectation changes (justified by the migration):
+  tools/test-processes.py: user read of 0xB8000 now faults error=0x4 (not
+  present) instead of 0x5; idle must resume on the PDX-008H kernel root.
+  Userspace null dereference now reports error=0x4.
+Build/test commands: README "Verify PDX-002 through PDX-008H" (adds
+  tools/test-address-space.py and the --identity-fault image).
+Observed results (Hark sandbox, Debian 13 arm64 host, QEMU 10.0.13 TCG, 2026-12-04):
+  fmt clean; debug and release builds 0 warnings; kernel clippy (4 runs) and
+  user clippy clean.
+  Debug and release, all PASS: PDX-002 boot; PDX-003 interrupts + fatal #GP;
+  PDX-004 memory (128 MiB, 2 GiB, 5 GiB) + unmapped #PF; PDX-005 heap + OOM;
+  PDX-006 scheduler (3 boots) + stack overflow; PDX-007 processes + user
+  faults; PDX-008 shell + shutdown; PDX-008 shell + reboot; PDX-008H
+  address space (128 MiB, 2 GiB, 5 GiB); PDX-008H identity fault
+  (#PF error=0x0 cr2=0x30000000, halted).
+  Release shell session: utest attack 15/15 PASS (direct-map read and
+  retired identity read crash with #PF error=0x5 / 0x4); crash isolation and
+  crash reports; Ctrl+C ends a spinning program; spawnloop 20 frames
+  31984 -> 31984, kernel heap 4928 -> 4928; no zombies; shutdown ->
+  guest-shutdown; reboot -> guest-reset. Allocatable frames 32336 -> 32355
+  after reclaim (+19).
+  Real hardware: NOT tested.
+Must be tested on real hardware (next step, sacrificial BIOS/CSM x86_64 box):
+  GRUB Multiboot2 handoff and memory map; NX/WP present; CR3 switch with the
+  2 MiB direct map over real firmware maps (holes, ACPI, >4 GiB RAM); VGA
+  text through the uncached window; PIC/PIT/PS/2 (USB legacy emulation);
+  COM1 availability (or VGA-only diagnostics); idle stack switch and boot
+  stack reclaim; init, shell, Ctrl+C, crash isolation; shutdown (QEMU ports
+  only, expected to fail on hardware -> needs ACPI) and 8042 reboot.
+Recommended next step: manager review of
+  agent/hark/pdx-008h-address-space-hardening; then the real-hardware smoke.
+  PDX-009 stays blocked.
 ```
 
 ### Coordination rules

@@ -24,7 +24,6 @@ use crate::sync::IrqLock;
 const COM2: u16 = 0x2f8;
 const WIDTH: usize = 80;
 const HEIGHT: usize = 25;
-const VGA: *mut u16 = 0xb8000 as *mut u16;
 const INPUT_CAPACITY: usize = 1024;
 const LINE_CAPACITY: usize = 256;
 
@@ -128,9 +127,10 @@ fn com2_byte(byte: u8) {
 impl Terminal {
     fn cell(&self, row: usize, column: usize, byte: u8, color: u8) {
         // SAFETY: row/column are bounds-checked; the VGA text buffer is
-        // identity-mapped supervisor memory in every address space.
+        // supervisor memory shared by every address space (kspace VGA window).
         unsafe {
-            VGA.add(row * WIDTH + column)
+            crate::vga::base()
+                .add(row * WIDTH + column)
                 .write_volatile(u16::from(color) << 8 | u16::from(byte))
         };
     }
@@ -154,7 +154,13 @@ impl Terminal {
 
     fn scroll(&mut self) {
         // SAFETY: moves rows 1..HEIGHT up by one inside the 4000-byte buffer.
-        unsafe { core::ptr::copy(VGA.add(WIDTH), VGA, WIDTH * (HEIGHT - 1)) };
+        unsafe {
+            core::ptr::copy(
+                crate::vga::base().add(WIDTH),
+                crate::vga::base(),
+                WIDTH * (HEIGHT - 1),
+            )
+        };
         for column in 0..WIDTH {
             self.cell(HEIGHT - 1, column, b' ', DEFAULT_COLOR);
         }

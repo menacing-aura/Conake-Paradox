@@ -1,0 +1,426 @@
+//! PDX-008H: the kernel address space.
+//!
+//! The PDX-002 trampoline maps 0..1 GiB with writable, executable 2 MiB
+//! identity pages. `harden` replaces that with a kernel root built here:
+//!
+//! | Range | Mapping |
+//! |---|---|
+//! | `0x100000..image end` (P4 slot 0) | the kernel image at its link address, 4 KiB pages: boot header/trampoline R+NX, text R+X, rodata R+NX, data/bss R+W+NX; bootstrap page tables left unmapped |
+//! | `DIRECT_MAP_BASE + P` (P4 slot 256) | direct map of RAM-type regions only (usable, ACPI reclaimable, kernel, boot), R+W+NX, 2 MiB pages where a whole block is RAM, 4 KiB at edges; the kernel's text/rodata frames are aliased read-only |
+//! | `VGA_WINDOW` (P4 slot 384) | the VGA text page 0xB8000, R+W+NX, uncached |
+//! | slots 384+ (scratch, heap, kernel stacks) | the existing higher-half subtrees, shared unchanged |
+//!
+//! Nothing else is mapped below the image: page 0, legacy low memory, VGA's
+//! identity address and the rest of the old 0..1 GiB window now fault.
+//! Every mapping is supervisor-only. The image stays at its 1 MiB link
+//! address because relinking the kernel to the higher half needs a new boot
+//! trampoline (documented as remaining work in docs/memory.md).
+//!
+//! After the switch the bootstrap page tables and (when it lies outside the
+//! image) the Multiboot2 information are returned to the frame allocator.
+//! `reclaim_boot_stack` later returns the 64 KiB bootstrap stack once the
+//! idle thread runs on a guarded kernel stack.
+
+use core::fmt::Write;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use super::frame::FRAME_SIZE;
+use super::map::RegionKind;
+use super::vm::{MapError, PageFlags, Translation, PAGE_SIZE};
+use super::{set_phys_window, FRAMES};
+use crate::arch::x86_64::{self as arch, paging};
+use crate::serial::{self, Serial};
+
+/// Higher-half direct map of physical memory (P4 slot 256).
+pub const DIRECT_MAP_BASE: u64 = 0xffff_8000_0000_0000;
+/// One P4 slot: physical RAM above 512 GiB is not direct-mapped.
+pub const DIRECT_MAP_MAX: u64 = 512 << 30;
+/// Uncached VGA text window (P4 slot 384, away from the memory self-test page).
+pub const VGA_WINDOW: u64 = 0xffff_c000_4000_0000;
+const LARGE: u64 = 2 << 20;
+
+static DIRECT_LIMIT: AtomicU64 = AtomicU64::new(0);
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const LARGE_PAGES: usize = 0;
+const SMALL_PAGES: usize = 1;
+const IMAGE_PAGES: usize = 2;
+const RECLAIMED_TABLES: usize = 3;
+const RECLAIMED_INFO: usize = 4;
+const RECLAIMED_STACK: usize = 5;
+
+fn is_ram(kind: RegionKind) -> bool {
+    matches!(
+        kind,
+        RegionKind::Usable
+            | RegionKind::AcpiReclaimable
+            | RegionKind::KernelImage
+            | RegionKind::BootInfo
+            | RegionKind::BootstrapStack
+            | RegionKind::BootstrapPageTables
+    )
+}
+
+// Fields are reported through `Debug` in the boot panic message.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub enum HardenError {
+    NoTable,
+    SlotInUse(usize),
+    Map(MapError),
+}
+
+impl From<MapError> for HardenError {
+    fn from(error: MapError) -> Self {
+        Self::Map(error)
+    }
+}
+
+/// Build the kernel root, switch CR3, move the physical window, and reclaim
+/// the bootstrap page tables and boot information. Call once, after the
+/// memory and heap self-tests, with interrupts disabled.
+pub fn harden() -> Result<(), HardenError> {
+    let layout = arch::kernel_layout();
+    let (image_start, image_end) = layout.image;
+    let old_root = paging::active_root_phys();
+    let root = paging::new_table().ok_or(HardenError::NoTable)?;
+
+    // 1. The kernel image at its link address, per-section permissions.
+    let (pt_start, pt_end) = layout.boot_page_tables;
+    let mut page = image_start;
+    while page < image_end {
+        if !(pt_start..pt_end).contains(&page) {
+            let flags = if page < layout.text_start {
+                PageFlags::READ_ONLY
+            } else if page < layout.rodata_start {
+                PageFlags::EXECUTABLE
+            } else if page < layout.writable_start {
+                PageFlags::READ_ONLY
+            } else {
+                PageFlags::WRITABLE
+            };
+            // SAFETY: `root` is unpublished; the image is identity-loaded.
+            unsafe { paging::map_4k_into(root, page, page, flags) }?;
+            STATS[IMAGE_PAGES].fetch_add(1, Ordering::Relaxed);
+        }
+        page += PAGE_SIZE;
+    }
+
+    // 2. Direct map of RAM-type regions.
+    let mut runs = [(0u64, 0u64); 64];
+    let mut count = 0;
+    {
+        let frames = FRAMES.lock();
+        for region in frames.map().regions() {
+            if !is_ram(region.kind) || region.start >= DIRECT_MAP_MAX {
+                continue;
+            }
+            let start = region.start.next_multiple_of(FRAME_SIZE);
+            let end = (region.end & !(FRAME_SIZE - 1)).min(DIRECT_MAP_MAX);
+            if start >= end {
+                continue;
+            }
+            if count > 0 && runs[count - 1].1 == start {
+                runs[count - 1].1 = end;
+            } else if count < runs.len() {
+                runs[count] = (start, end);
+                count += 1;
+            }
+        }
+    }
+    let mut limit = 0;
+    for &(start, end) in &runs[..count] {
+        let mut phys = start;
+        while phys < end {
+            let read_only = (image_start..layout.writable_start).contains(&phys);
+            let block_fits = phys.is_multiple_of(LARGE)
+                && phys + LARGE <= end
+                && (phys + LARGE <= image_start || phys >= layout.writable_start);
+            // SAFETY: unpublished root.
+            if block_fits {
+                unsafe {
+                    paging::map_2m_into(root, DIRECT_MAP_BASE + phys, phys, PageFlags::WRITABLE)
+                }?;
+                STATS[LARGE_PAGES].fetch_add(1, Ordering::Relaxed);
+                phys += LARGE;
+            } else {
+                let flags = if read_only {
+                    PageFlags::READ_ONLY
+                } else {
+                    PageFlags::WRITABLE
+                };
+                unsafe { paging::map_4k_into(root, DIRECT_MAP_BASE + phys, phys, flags) }?;
+                STATS[SMALL_PAGES].fetch_add(1, Ordering::Relaxed);
+                phys += PAGE_SIZE;
+            }
+        }
+        limit = limit.max(end);
+    }
+
+    // 3. Shared higher-half subtrees (scratch, heap, kernel stacks).
+    for index in 256..512 {
+        let entry = paging::p4_entry(old_root, index);
+        if entry & 1 == 0 {
+            continue;
+        }
+        if paging::p4_entry(root, index) & 1 != 0 {
+            return Err(HardenError::SlotInUse(index));
+        }
+        // SAFETY: unpublished root; the subtree stays live.
+        unsafe { paging::copy_p4_entry(old_root, root, index) };
+    }
+
+    // 4. VGA text page, uncached.
+    // SAFETY: unpublished root; 0xB8000 is the VGA text MMIO page.
+    unsafe {
+        paging::map_4k_into(
+            root,
+            VGA_WINDOW,
+            0xb8000,
+            PageFlags::WRITABLE | PageFlags::NO_CACHE,
+        )
+    }?;
+
+    // 5. Switch. Nothing may touch page tables between the CR3 load and the
+    // window move (both run with interrupts off on this CPU).
+    let enabled = arch::disable_interrupts_saved();
+    {
+        let _tables = super::vm::lock_page_tables();
+        // SAFETY: the new root maps this code, the boot stack, the
+        // GDT/IDT/TSS (image data), the heap and every page table.
+        unsafe { paging::activate_kernel_root(root) };
+        set_phys_window(DIRECT_MAP_BASE, limit);
+        crate::vga::set_base(VGA_WINDOW);
+    }
+    arch::restore_interrupts(enabled);
+    DIRECT_LIMIT.store(limit, Ordering::Relaxed);
+
+    // 6. Reclaim: the old tables are no longer reachable from any root.
+    let tables = FRAMES
+        .lock()
+        .reclaim(RegionKind::BootstrapPageTables, pt_start, pt_end);
+    STATS[RECLAIMED_TABLES].store(tables as u64, Ordering::Relaxed);
+    let (info_start, info_end) = super::boot_info_range();
+    let info_start = info_start & !(FRAME_SIZE - 1);
+    let info_end = info_end.next_multiple_of(FRAME_SIZE);
+    // Boot information inside the image's page span stays mapped as image
+    // memory, so it is only reclaimed when it lies outside the image.
+    let info = if info_end <= image_start || info_start >= image_end {
+        FRAMES
+            .lock()
+            .reclaim(RegionKind::BootInfo, info_start, info_end)
+    } else {
+        0
+    };
+    STATS[RECLAIMED_INFO].store(info as u64, Ordering::Relaxed);
+
+    let _ = writeln!(
+        Serial,
+        "[paradox] address space: kernel root {root:#x}; direct map {DIRECT_MAP_BASE:#x} for RAM below {} MiB ({} x 2 MiB, {} x 4 KiB); image {image_start:#x}-{image_end:#x} ({} pages); VGA window {VGA_WINDOW:#x}",
+        limit >> 20,
+        STATS[LARGE_PAGES].load(Ordering::Relaxed),
+        STATS[SMALL_PAGES].load(Ordering::Relaxed),
+        STATS[IMAGE_PAGES].load(Ordering::Relaxed),
+    );
+    let _ = writeln!(
+        Serial,
+        "[paradox] address space: bootstrap identity map retired; reclaimed boot page tables {} KiB, boot info {} KiB",
+        tables as u64 * 4,
+        info as u64 * 4
+    );
+    Ok(())
+}
+
+/// Return the bootstrap stack after the idle thread left it: unmap it from
+/// the kernel image and give its frames to the allocator.
+pub fn reclaim_boot_stack() -> usize {
+    let (bottom, top) = arch::kernel_layout().boot_stack;
+    {
+        let _tables = super::vm::lock_page_tables();
+        let mut page = bottom;
+        while page < top {
+            // SAFETY: nothing runs on or references the bootstrap stack any
+            // more; the kernel root is active (idle runs on it).
+            let _ = unsafe { paging::unmap_4k(page) };
+            page += PAGE_SIZE;
+        }
+    }
+    let frames = FRAMES
+        .lock()
+        .reclaim(RegionKind::BootstrapStack, bottom, top);
+    STATS[RECLAIMED_STACK].store(frames as u64, Ordering::Relaxed);
+    let _ = writeln!(
+        Serial,
+        "[paradox] address space: idle moved to a guarded kernel stack; reclaimed boot stack {} KiB",
+        frames as u64 * 4
+    );
+    frames
+}
+
+/// Reclaimed frames: (boot page tables, boot info, boot stack).
+pub fn reclaimed() -> (u64, u64, u64) {
+    (
+        STATS[RECLAIMED_TABLES].load(Ordering::Relaxed),
+        STATS[RECLAIMED_INFO].load(Ordering::Relaxed),
+        STATS[RECLAIMED_STACK].load(Ordering::Relaxed),
+    )
+}
+
+fn check(ok: bool, what: &str) {
+    if !ok {
+        panic!("address space test failed: {what}");
+    }
+}
+
+fn flags_of(virt: u64) -> Option<PageFlags> {
+    match paging::translate(virt) {
+        Translation::Mapped { flags, .. } => Some(flags),
+        Translation::NotMapped => None,
+    }
+}
+
+/// Boot self-test of the hardened address space (COM1, tools/test-address-space.py).
+pub fn selftest() {
+    let layout = arch::kernel_layout();
+    let (image_start, image_end) = layout.image;
+
+    // Low memory: only the kernel image remains.
+    for address in [
+        0,
+        0x1000,
+        0x7000,
+        0x9_f000,
+        0xb_8000,
+        0xf_f000,
+        image_end,
+        0x0200_0000,
+        0x3fff_f000,
+    ] {
+        if address >= image_start && address < image_end {
+            continue;
+        }
+        check(
+            flags_of(address).is_none(),
+            "old identity address still mapped",
+        );
+    }
+    let (small, huge, user) = paging::audit_p4_slot(paging::kernel_root_phys(), 0);
+    check(huge == 0 && user == 0, "slot 0 has huge or user mappings");
+    let (pt_start, pt_end) = layout.boot_page_tables;
+    let (stack_bottom, stack_top) = layout.boot_stack;
+    let mut expected = (image_end - image_start - (pt_end - pt_start)) / PAGE_SIZE;
+    if reclaimed().2 > 0 {
+        expected -= (stack_top - stack_bottom) / PAGE_SIZE;
+    }
+    check(
+        small as u64 == expected,
+        "slot 0 holds more than the kernel image",
+    );
+    let _ = writeln!(
+        Serial,
+        "[paradox] address space test: low memory: only the kernel image ({small} pages, supervisor) remains below 1 GiB: PASS"
+    );
+
+    // Image permissions (W^X).
+    let text = flags_of(layout.text_start).unwrap_or(PageFlags::WRITABLE);
+    let rodata = flags_of(layout.rodata_start).unwrap_or(PageFlags::WRITABLE);
+    let data = flags_of(layout.writable_start).unwrap_or(PageFlags::EXECUTABLE);
+    let boot = flags_of(image_start).unwrap_or(PageFlags::WRITABLE);
+    check(
+        text.contains(PageFlags::EXECUTABLE) && !text.contains(PageFlags::WRITABLE),
+        "text not R+X",
+    );
+    for flags in [rodata, boot] {
+        check(
+            !flags.contains(PageFlags::EXECUTABLE) && !flags.contains(PageFlags::WRITABLE),
+            "rodata/boot not R+NX",
+        );
+    }
+    check(
+        data.contains(PageFlags::WRITABLE) && !data.contains(PageFlags::EXECUTABLE),
+        "data not RW+NX",
+    );
+    check(
+        [text, rodata, data]
+            .iter()
+            .all(|f| !f.contains(PageFlags::USER)),
+        "image page is user-accessible",
+    );
+    check(
+        flags_of(pt_start).is_none(),
+        "boot page tables still mapped",
+    );
+    let _ = writeln!(
+        Serial,
+        "[paradox] address space test: image W^X: text R+X, rodata R+NX, data R+W+NX, boot tables unmapped: PASS"
+    );
+
+    // Direct map: RW+NX supervisor RAM, read-only alias of kernel code.
+    let alias = flags_of(DIRECT_MAP_BASE + layout.text_start).unwrap_or(PageFlags::WRITABLE);
+    check(
+        !alias.contains(PageFlags::WRITABLE) && !alias.contains(PageFlags::EXECUTABLE),
+        "direct-map alias of kernel text is writable or executable",
+    );
+    let frame = super::allocate_frame().expect("address space test: no frame");
+    let direct =
+        super::phys_to_virt(frame.start(), FRAME_SIZE).expect("frame outside window") as u64;
+    check(
+        direct == DIRECT_MAP_BASE + frame.start(),
+        "window is not the direct map",
+    );
+    let flags = flags_of(direct).unwrap_or(PageFlags::EXECUTABLE);
+    check(
+        flags.contains(PageFlags::WRITABLE)
+            && !flags.contains(PageFlags::EXECUTABLE)
+            && !flags.contains(PageFlags::USER),
+        "direct map not RW+NX supervisor",
+    );
+    // Data written through the direct map is visible through a second mapping.
+    let scratch = 0xffff_c000_0000_0000u64;
+    // SAFETY: the frame is ours; the scratch page is unused at this point.
+    unsafe { (direct as *mut u64).write_volatile(0x5041_5241_444f_5848) };
+    let mapped = super::vm::map_page(
+        scratch,
+        frame,
+        PageFlags::WRITABLE,
+        super::vm::MapMode::FailIfMapped,
+    );
+    check(mapped.is_ok(), "scratch mapping");
+    // SAFETY: just mapped.
+    let seen = unsafe { (scratch as *const u64).read_volatile() };
+    let _ = super::vm::unmap_page(scratch);
+    let _ = super::free_frame(frame);
+    check(
+        seen == 0x5041_5241_444f_5848,
+        "direct-map data not visible through a second mapping",
+    );
+    let (offset, limit) = super::phys_window();
+    let _ = writeln!(
+        Serial,
+        "[paradox] address space test: direct map {offset:#x}..+{limit:#x}: RW+NX supervisor, kernel text alias R+NX, data coherent: PASS"
+    );
+    let vga = flags_of(VGA_WINDOW).unwrap_or(PageFlags::EXECUTABLE);
+    check(
+        vga.contains(PageFlags::WRITABLE) && !vga.contains(PageFlags::EXECUTABLE),
+        "VGA window",
+    );
+    let (tables, info, _) = reclaimed();
+    check(tables == 3, "boot page tables not reclaimed");
+    let _ = writeln!(
+        Serial,
+        "[paradox] address space test: VGA window, reclaimed {} boot page-table frames and {info} boot-info frames: PASS",
+        tables
+    );
+    serial::write_str("[paradox] address space test: PASS\n");
+}
+
+/// PDX-008H fault image: touch an address the bootstrap identity map used to
+/// cover (768 MiB). Expects a supervisor #PF with CR2 = 0x30000000.
+#[cfg(feature = "test-identity-access")]
+pub fn touch_old_identity() {
+    serial::write_str(
+        "[paradox] address space test: reading retired identity address 0x30000000\n",
+    );
+    // SAFETY: deliberately invalid; must fault.
+    let value = unsafe { core::ptr::read_volatile(0x3000_0000 as *const u64) };
+    panic!("old identity address readable: {value:#x}");
+}

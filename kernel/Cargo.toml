@@ -13,6 +13,8 @@ test-unmapped-access = []
 test-heap-oom = []
 # PDX-006: overflow a kernel thread stack into its guard page (expects #DF).
 test-stack-overflow = []
+# PDX-008H: read an address the retired bootstrap identity map covered (expects #PF).
+test-identity-access = []
 
 [dependencies]
 paradox-abi = { path = "../abi" }

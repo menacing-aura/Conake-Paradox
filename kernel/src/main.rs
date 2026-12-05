@@ -68,6 +68,16 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "test-heap-oom")]
     heap::selftest::trigger_oom();
 
+    // PDX-008H: retire the bootstrap identity map. From here on the kernel
+    // reaches physical memory only through the higher-half direct map.
+    if let Err(error) = memory::kspace::harden() {
+        panic!("address-space hardening failed: {error:?}");
+    }
+    memory::kspace::selftest();
+
+    #[cfg(feature = "test-identity-access")]
+    memory::kspace::touch_old_identity();
+
     // The bootstrap context becomes the idle thread. Test threads start
     // running on the first timer tick after interrupts are enabled.
     sched::init();

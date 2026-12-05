@@ -2,7 +2,17 @@ use core::ptr::write_volatile;
 
 const WIDTH: usize = 80;
 const HEIGHT: usize = 25;
-const VGA_BUFFER: *mut u16 = 0xb8000 as *mut u16;
+/// VGA text buffer: physical 0xB8000 through the bootstrap identity map in
+/// early boot, then a dedicated uncached higher-half mapping (PDX-008H).
+static VGA_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0xb8000);
+
+pub fn base() -> *mut u16 {
+    VGA_BASE.load(core::sync::atomic::Ordering::Relaxed) as *mut u16
+}
+
+pub fn set_base(virt: u64) {
+    VGA_BASE.store(virt, core::sync::atomic::Ordering::Relaxed);
+}
 
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
@@ -54,6 +64,6 @@ fn write_cell(row: usize, column: usize, byte: u8, foreground: Color, background
     let offset = row * WIDTH + column;
 
     unsafe {
-        write_volatile(VGA_BUFFER.add(offset), value);
+        write_volatile(base().add(offset), value);
     }
 }

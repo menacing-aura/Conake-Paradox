@@ -111,44 +111,78 @@ pages. Planned uses of large pages: the higher-half direct map of physical
 memory and large contiguous kernel regions. Adding `map_large`/`map_range`
 extends the API without changing existing callers.
 
-## Bootstrap identity-map migration
+## Kernel address space (PDX-008H, implemented)
 
-Current state (PDX-002 trampoline): P4[0] -> P3[0] -> one P2 with 512 x 2 MiB
-writable, executable pages identity-mapping 0..1 GiB. The kernel (linked at
-1 MiB), its stacks, the IDT/GDT/TSS, VGA, the Multiboot2 info and the boot
-page tables all live there.
+Status: implemented and tested in QEMU (debug and release, 128 MiB, 2 GiB,
+5 GiB). Not tested on real hardware.
 
-Phase 0 — PDX-004 (now, coexistence):
-- The identity map stays untouched and is the physical-memory window
-  (`PHYS_WINDOW_OFFSET = 0`, `PHYS_WINDOW_LIMIT = 1 GiB`).
-- `vm::map_page`/`unmap_page` reject any address below 1 GiB
-  (`ProtectedRange`), so nothing can unmap kernel code, stacks, VGA, boot
-  structures or live page tables. New mappings live elsewhere (tests use the
-  higher-half scratch page 0xffffc00000000000) and are built with new 4 KiB
-  tables hanging off the same P4.
-- The boot page tables, boot stack and boot info are reserved in the map.
+History: the PDX-002 trampoline maps 0..1 GiB with 512 writable, executable
+2 MiB identity pages (P4[0] -> P3[0] -> P2). PDX-004..008 used that window
+for everything (page tables, VGA, boot info). PDX-008H retires it.
 
-Phase 1 — kernel address space milestone (future):
-1. Add large-page mapping to the API.
-2. Build a fresh P4 with: a higher-half direct map of RAM (e.g. at
-   0xffff800000000000) using 2 MiB/1 GiB pages, RW+NX; the kernel image with
-   per-section 4 KiB permissions (text RX, rodata R+NX, data/bss RW+NX);
-   VGA/MMIO with NO_CACHE; a temporary identity mapping only for the page(s)
-   holding the CR3-switch code and current stack.
-3. Load CR3 (full non-global TLB flush), then set `PHYS_WINDOW_OFFSET` to
-   the direct-map base. Page-table and allocator code are unaffected.
-4. Remove the temporary identity mapping so low addresses (including null)
-   fault.
-Phase 2 — reclaim: copy anything still needed from the Multiboot2 info,
-then free the `BootInfo`, `BootstrapPageTables` and `BootstrapStack` frames
-(after switching to kernel stacks and the new P4). Legacy low memory stays
-withheld; an SMP AP trampoline will need one page below 1 MiB.
-Optionally relink the kernel to the higher half (0xffffffff80000000), which
-needs a boot.s change.
+`memory::kspace::harden()` runs once, after the memory and heap self-tests
+and before the scheduler, with interrupts disabled:
 
-Invariant at every step: never unmap the page holding the current RIP or RSP,
-the active page tables, or the IDT/GDT/TSS, and switch address spaces with a
-single CR3 load.
+1. Build a fresh kernel P4 (frames from the allocator):
+
+   | Range | P4 slot | Mapping |
+   |---|---:|---|
+   | `0x100000 .. __paradox_kernel_end` | 0 | kernel image at its link address, 4 KiB pages: `.boot` (Multiboot2 header + 32-bit trampoline) R+NX, `.text` R+X, `.rodata` R+NX, `.data`/`.bss` R+W+NX; the bootstrap page tables are left out |
+   | `0xffff800000000000 + P` | 256 | direct map of RAM-type regions only (Usable, AcpiReclaimable, KernelImage, BootInfo, BootstrapStack, BootstrapPageTables), R+W+NX, 2 MiB pages where a whole block is RAM and outside the image's text/rodata, 4 KiB elsewhere; text/rodata frames are aliased R+NX |
+   | `0xffffc00040000000` | 384 | VGA text page 0xB8000, R+W+NX, uncached (PCD+PWT) |
+   | `0xffffc000..`, `0xffffd000..`, `0xffffe000..` | 384, 416, 448 | memory self-test scratch, kernel heap, kernel stacks: the existing subtrees, shared unchanged |
+
+   Everything is supervisor-only. Reserved, ACPI NVS, MMIO holes and legacy
+   low memory are not in the direct map (map them explicitly, with the
+   right cache type, when a driver needs them).
+2. Load CR3 with the new root and, before any other page-table access, move
+   the physical window to the direct map (`phys_to_virt(P) =
+   0xffff800000000000 + P`, limit = end of the highest mapped RAM run).
+   Page-table code, the frame allocator, process copies and user address
+   spaces all go through `phys_to_virt`, so they moved with it. VGA output
+   (`vga.rs`, console) uses the VGA window.
+3. Reclaim the three bootstrap page-table frames (12 KiB): no root
+   references them any more.
+4. Reclaim the Multiboot2 information when it lies outside the kernel
+   image's page span. Under QEMU+GRUB it lies inside the image span (GRUB
+   places it in `.bss` space), so 0 KiB is reclaimed: those bytes are image
+   memory already, and nothing reads the structure after `memory::init`.
+5. `sched::run_idle` moves the idle thread from the 64 KiB bootstrap stack
+   to a guarded 16 KiB kernel stack, then `kspace::reclaim_boot_stack`
+   unmaps the bootstrap stack from the image mapping and returns its 16
+   frames (64 KiB) to the allocator.
+
+Low mappings that remain: only the kernel image, because the kernel is
+linked and executed at 1 MiB. Its P4[0] subtree is copied into every user
+address space as supervisor-only (interrupts, syscalls and the ring-3 entry
+trampoline execute there while a user CR3 is active). Page 0, legacy low
+memory, `0xB8000` and the rest of 0..1 GiB now fault, for the kernel and for
+userspace.
+
+User address spaces copy P4[0] (image) and P4[256..511] (direct map, VGA,
+heap, stacks) from the kernel root, with USER cleared; P4[1] stays private.
+New top-level kernel slots created after a process exists would not appear
+in it (none are created today).
+
+Remaining step (not done): relink the kernel to the higher half
+(e.g. 0xffffffff80000000, code model `kernel`). That needs a new boot
+trampoline that maps both the load address and the high address, and lets
+P4[0] become entirely user-owned.
+
+Invariants kept: never unmap the running RIP/RSP, the active tables or the
+GDT/IDT/TSS; switch with a single CR3 load; W^X everywhere (no writable
+alias of kernel code); supervisor-only kernel mappings; `vm::map_page` still
+refuses virtual addresses below 1 GiB.
+
+Verification: `tools/test-address-space.py` checks the boot self-test
+(`kspace::selftest`: old identity addresses unmapped, only image pages in
+P4[0], no huge or user entries there, section permissions, direct-map
+permissions and the read-only text alias, data coherence between the direct
+map and a second mapping, VGA window, reclaim counts) at 128 MiB, 2 GiB and
+5 GiB, then init and the shell. `--identity-fault` boots an image whose
+kernel reads 0x30000000 and expects `#PF error=0x0 cr2=0x30000000` and a
+halt. `utest attack` adds user reads of the direct map and of a retired
+identity address (both must crash the process with #PF).
 
 ## Security invariants
 
@@ -160,7 +194,8 @@ single CR3 load.
   (`WritableExecutable`). The restrictive default is read-only, NX,
   supervisor.
 - User and supervisor mappings are distinct (`USER`); intermediate tables get
-  US only when a user leaf requires it. No user mappings are created yet.
+  US only when a user leaf requires it. User mappings exist only in each
+  process's private P4[1] (PDX-007/008).
 - CR0.WP is set, so read-only pages bind ring 0 too. EFER.NXE is set; if the
   CPU lacked NX, non-executable mappings fail (`NoExecuteUnsupported`) rather
   than silently becoming executable.
@@ -185,8 +220,12 @@ then proves the kernel still takes timer and keyboard IRQs and idles.
 ## Assumptions that are QEMU/boot-path specific
 
 - BIOS boot through GRUB Multiboot2 with a memory-map tag; no UEFI adapter.
-- The Multiboot2 info and every page-table frame are below 1 GiB.
-- Kernel loaded at 1 MiB physical, identity-mapped, linked at the same address.
+- The Multiboot2 info and every page-table frame are below 1 GiB (the info is
+  parsed before the PDX-008H switch).
+- Kernel loaded at 1 MiB physical and linked at the same address; after
+  PDX-008H only its own pages stay mapped low.
+- The direct map uses 2 MiB pages and covers RAM-type regions only; RAM above
+  512 GiB is not mapped.
 - The CPU supports NX (QEMU's default CPU does).
 - Physical RAM above 4 GiB is reported but not tracked by the bitmap.
 - 0..1 MiB is withheld wholesale.

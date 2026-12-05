@@ -21,6 +21,7 @@ SECTIONS
 
     .rodata : ALIGN(4K)
     {
+        __paradox_rodata_start = .;
         *(.rodata .rodata.*)
     }
 

@@ -122,6 +122,12 @@ pub enum UnmapError {
 /// Serializes every page-table modification on the active address space.
 static PAGE_TABLE_LOCK: IrqLock<()> = IrqLock::new(());
 
+/// For the PDX-008H kernel address-space switch, which edits low kernel
+/// mappings that `map_page`/`unmap_page` deliberately refuse.
+pub(crate) fn lock_page_tables() -> crate::sync::IrqLockGuard<'static, ()> {
+    PAGE_TABLE_LOCK.lock()
+}
+
 fn in_protected_range(virt: u64) -> bool {
     virt < BOOTSTRAP_IDENTITY_END
 }

@@ -29,11 +29,12 @@ The initial fixed-layout process image is:
 | `0x0000008000002000` | 4 KiB | unmapped guard |
 | `0x0000008000003000` | 4 KiB | user stack, read/write, NX |
 
-Each address space shares P4 slots for kernel high mappings and supervisor-only
-bootstrap identity mappings, while P4 slot 1 is private to userspace. Kernel
-heap, kernel stacks, kernel code/data, page tables, physical-memory window, and
-bootstrap identity mappings never receive `USER` permissions in the process
-address space.
+Each address space shares P4 slots for kernel high mappings and the
+supervisor-only kernel image in P4 slot 0, while P4 slot 1 is private to
+userspace. (Before PDX-008H, slot 0 was the whole 0..1 GiB bootstrap identity
+map; now it holds only the kernel image, see docs/memory.md.) Kernel heap,
+kernel stacks, kernel code/data, page tables and the direct map never receive
+`USER` permissions in the process address space.
 
 ## Ring 3 transition
 

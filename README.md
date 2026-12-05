@@ -63,7 +63,7 @@ the shell there (type `help`). For a headless shell, add a second serial port
 and attach a terminal to it, e.g. `-serial file:com1.log -serial stdio`
 (keyboard input still comes from the VGA window or QMP; COM2 is output only).
 
-## Verify PDX-002 through PDX-008
+## Verify PDX-002 through PDX-008H
 
 Run the boot, interrupt, memory, heap, and separate failure-path checks against
 both profiles.
@@ -103,15 +103,24 @@ for profile in debug release; do
     tools/test-processes.py
     tools/test-shell.py                  # PDX-008 interactive session, then shutdown
     tools/test-shell.py --reboot         # PDX-008 short session, then reboot
+    tools/test-address-space.py          # PDX-008H, at 128 MiB, 2 GiB and 5 GiB
     tools/build-image.sh "$profile" --user-fault
     tools/test-processes.py --user-fault
+    tools/build-image.sh "$profile" --identity-fault
+    tools/test-address-space.py --identity-fault
 done
 ```
+
+The PDX-008H address-space test checks that the kernel runs on its own root
+(kernel image at its 1 MiB link address, higher-half direct map at
+`0xffff800000000000`, uncached VGA window) with the 0..1 GiB bootstrap
+identity map retired and the bootstrap page tables and stack reclaimed; see
+docs/memory.md.
 
 The PDX-008 shell test boots with COM1 (kernel log) and COM2 (console
 mirror), types through the QMP keyboard, and checks PID 1 and the shell,
 blocking READ (CPU idles in HLT with IF=1), quoting and `$?`, every builtin
-class, registry programs, pipes, the user heap, process isolation, 13
+class, registry programs, pipes, the user heap, process isolation, 15
 malicious actions (`utest attack`), crash reports, Ctrl+C on a spinning
 program, line editing and history, zero frame/kernel-heap leak over 20
 launches (`utest spawnloop 20`), no zombies afterwards, and shutdown (ACPI

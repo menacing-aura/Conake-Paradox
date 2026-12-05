@@ -2,7 +2,7 @@
 # Build the Paradox kernel and wrap it in a BIOS-bootable ISO (GRUB as the
 # temporary Multiboot2 loader). Output: target/paradox.iso
 #
-# Usage: tools/build-image.sh [debug|release] [--fatal|--memory-fault|--heap-oom|--stack-overflow|--user-fault]
+# Usage: tools/build-image.sh [debug|release] [--fatal|--memory-fault|--heap-oom|--stack-overflow|--user-fault|--identity-fault]
 # The default profile is debug.
 # --fatal builds target/paradox-fatal.iso with the intentional #GP enabled.
 # --memory-fault builds target/paradox-memory-fault.iso, which reads the
@@ -12,6 +12,8 @@
 # --stack-overflow builds target/paradox-stack-overflow.iso, whose only thread
 # recurses into its kernel-stack guard page (expects #DF on the IST1 stack).
 # --user-fault builds target/paradox-user-fault.iso to exercise ring 3 faults
+# --identity-fault builds target/paradox-identity-fault.iso (PDX-008H): the kernel
+#   reads 0x30000000, which the retired bootstrap identity map used to cover
 # and verify that the kernel remains operational.
 #
 # Needs: cargo (toolchain from rust-toolchain.toml), grub-mkrescue,
@@ -25,7 +27,7 @@ PROFILE="${1:-debug}"
 GRUB_PC_DIR="${GRUB_PC_DIR:-/usr/lib/grub/i386-pc}"
 ISO="target/paradox.iso"
 CARGO_ARGS=()
-USAGE="usage: tools/build-image.sh [debug|release] [--fatal|--memory-fault|--heap-oom|--stack-overflow|--user-fault]"
+USAGE="usage: tools/build-image.sh [debug|release] [--fatal|--memory-fault|--heap-oom|--stack-overflow|--user-fault|--identity-fault]"
 
 case "$PROFILE" in
     debug) ;;
@@ -48,6 +50,9 @@ elif [[ "${2:-}" == "--stack-overflow" && $# -eq 2 ]]; then
 elif [[ "${2:-}" == "--user-fault" && $# -eq 2 ]]; then
     ISO="target/paradox-user-fault.iso"
     CARGO_ARGS+=(--features test-user-fault)
+elif [[ "${2:-}" == "--identity-fault" && $# -eq 2 ]]; then
+    ISO="target/paradox-identity-fault.iso"
+    CARGO_ARGS+=(--features test-identity-access)
 elif [[ $# -gt 1 ]]; then
     echo "$USAGE" >&2
     exit 2

@@ -24,6 +24,9 @@ extern "C" {
     static paradox_boot_page_tables_end: u8;
     static paradox_boot_stack_bottom: u8;
     static paradox_boot_stack_top: u8;
+    static __paradox_text_start: u8;
+    static __paradox_rodata_start: u8;
+    static __paradox_writable_start: u8;
 }
 
 /// Physical ranges of the loaded kernel and its bootstrap state. The kernel
@@ -34,6 +37,11 @@ pub struct KernelLayout {
     pub image: (u64, u64),
     pub boot_page_tables: (u64, u64),
     pub boot_stack: (u64, u64),
+    /// Page-aligned section starts (linker.ld): boot header/trampoline,
+    /// text, rodata, then data+bss until the image end.
+    pub text_start: u64,
+    pub rodata_start: u64,
+    pub writable_start: u64,
     pub entry: u64,
 }
 
@@ -51,6 +59,9 @@ pub fn kernel_layout() -> KernelLayout {
             (&raw const paradox_boot_stack_bottom) as u64,
             (&raw const paradox_boot_stack_top) as u64,
         ),
+        text_start: (&raw const __paradox_text_start) as u64,
+        rodata_start: (&raw const __paradox_rodata_start) as u64,
+        writable_start: (&raw const __paradox_writable_start) as u64,
         entry: crate::_start as *const () as u64,
     }
 }
@@ -123,6 +134,27 @@ pub unsafe fn init_interrupts() {
 pub unsafe fn set_rsp0(top: Option<u64>) {
     // SAFETY: the caller provides a valid mapped kernel stack or None for idle.
     unsafe { gdt::set_rsp0(top) };
+}
+
+/// Switch to the stack ending at `top` and call `entry` there; never returns.
+/// Used once to move the idle thread off the bootstrap stack (PDX-008H).
+///
+/// # Safety
+/// `top` must be the 16-byte-aligned top of a mapped, writable, unused
+/// kernel stack that stays alive forever; nothing on the old stack may be
+/// referenced afterwards.
+pub unsafe fn switch_stack_and_call(top: u64, entry: extern "C" fn() -> !) -> ! {
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {top}",
+            "xor ebp, ebp",
+            "call {entry}",
+            "ud2",
+            top = in(reg) top,
+            entry = in(reg) entry,
+            options(noreturn)
+        )
+    }
 }
 
 /// Enable maskable interrupts and halt until the next one arrives.

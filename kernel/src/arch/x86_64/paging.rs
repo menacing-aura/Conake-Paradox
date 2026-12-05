@@ -1,8 +1,9 @@
 //! x86_64 4-level page-table mechanics.
 //!
 //! Only this file knows the entry format. Page-table frames are reached through
-//! the kernel's physical-memory window (`memory::phys_to_virt`), which today is
-//! the bootstrap identity map and later becomes a higher-half direct map.
+//! the kernel's physical-memory window (`memory::phys_to_virt`): the bootstrap
+//! identity map during early boot, then the higher-half direct map after the
+//! PDX-008H kernel address-space switch (`memory::kspace`).
 
 use alloc::vec::Vec;
 use core::arch::asm;
@@ -90,6 +91,135 @@ fn active_root() -> u64 {
     // SAFETY: reading CR3 has no side effects.
     unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
     cr3 & ADDRESS_MASK
+}
+
+/// PDX-008H: a zeroed page-table frame for building the kernel root.
+pub(crate) fn new_table() -> Option<u64> {
+    let frame = memory::allocate_page_table_frame()?;
+    let pointer = table(frame.start());
+    // SAFETY: fresh frame inside the physical window.
+    unsafe { pointer.write_bytes(0, ENTRIES) };
+    Some(frame.start())
+}
+
+/// PDX-008H: install a 4 KiB leaf in an unpublished root.
+///
+/// # Safety
+/// `root` is not active and has no other writers.
+pub(crate) unsafe fn map_4k_into(
+    root: u64,
+    virt: u64,
+    phys: u64,
+    flags: PageFlags,
+) -> Result<(), MapError> {
+    let frame = PhysFrame::from_start(phys).ok_or(MapError::Misaligned)?;
+    unsafe {
+        map_in(
+            root,
+            virt,
+            frame,
+            flags,
+            MapMode::FailIfMapped,
+            memory::allocate_page_table_frame,
+        )
+    }
+}
+
+/// PDX-008H: install a 2 MiB leaf in an unpublished root (direct map).
+///
+/// # Safety
+/// As for [`map_4k_into`]; `virt` and `phys` are 2 MiB aligned.
+pub(crate) unsafe fn map_2m_into(
+    root: u64,
+    virt: u64,
+    phys: u64,
+    flags: PageFlags,
+) -> Result<(), MapError> {
+    const SIZE: u64 = 2 << 20;
+    if !virt.is_multiple_of(SIZE) || !phys.is_multiple_of(SIZE) {
+        return Err(MapError::Misaligned);
+    }
+    let bits = leaf_bits(flags)? | HUGE;
+    let [i4, i3, i2, _] = indices(virt);
+    let mut allocate = memory::allocate_page_table_frame;
+    unsafe {
+        let p3 = next_table(table(root).add(i4), false, &mut allocate)?;
+        let p2 = next_table(table(p3).add(i3), false, &mut allocate)?;
+        let entry = table(p2).add(i2);
+        if entry.read_volatile() & PRESENT != 0 {
+            return Err(MapError::AlreadyMapped);
+        }
+        entry.write_volatile(phys | bits);
+    }
+    Ok(())
+}
+
+/// Raw P4 entry `index` of `root`.
+pub(crate) fn p4_entry(root: u64, index: usize) -> u64 {
+    // SAFETY: index < 512 within a valid table.
+    unsafe { table(root).add(index).read_volatile() }
+}
+
+/// Copy P4 entry `index` (a whole shared subtree) from `from` into `to`.
+///
+/// # Safety
+/// `to` is unpublished; the subtree stays valid for both roots.
+pub(crate) unsafe fn copy_p4_entry(from: u64, to: u64, index: usize) {
+    unsafe { table(to).add(index).write_volatile(p4_entry(from, index)) };
+}
+
+/// Load `root` as the kernel address space (PDX-008H switch). The caller
+/// must move the physical window to the new root's direct map before any
+/// other page-table access.
+///
+/// # Safety
+/// Interrupts disabled; `root` maps the running code, stack, GDT/IDT/TSS.
+pub(crate) unsafe fn activate_kernel_root(root: u64) {
+    switch_root(root);
+    KERNEL_ROOT.store(root, Ordering::Relaxed);
+}
+
+/// Count the leaves under P4 entry `index` of `root`:
+/// (4 KiB leaves, huge leaves, leaves or tables with USER set).
+pub(crate) fn audit_p4_slot(root: u64, index: usize) -> (usize, usize, usize) {
+    let (mut small, mut huge, mut user) = (0, 0, 0);
+    let entry = p4_entry(root, index);
+    if entry & PRESENT == 0 {
+        return (0, 0, 0);
+    }
+    user += usize::from(entry & USER != 0);
+    let p3 = entry & ADDRESS_MASK;
+    for i3 in 0..ENTRIES {
+        // SAFETY: valid tables reached through the physical window.
+        let e3 = unsafe { table(p3).add(i3).read_volatile() };
+        if e3 & PRESENT == 0 {
+            continue;
+        }
+        user += usize::from(e3 & USER != 0);
+        if e3 & HUGE != 0 {
+            huge += 1;
+            continue;
+        }
+        for i2 in 0..ENTRIES {
+            let e2 = unsafe { table(e3 & ADDRESS_MASK).add(i2).read_volatile() };
+            if e2 & PRESENT == 0 {
+                continue;
+            }
+            user += usize::from(e2 & USER != 0);
+            if e2 & HUGE != 0 {
+                huge += 1;
+                continue;
+            }
+            for i1 in 0..ENTRIES {
+                let e1 = unsafe { table(e2 & ADDRESS_MASK).add(i1).read_volatile() };
+                if e1 & PRESENT != 0 {
+                    small += 1;
+                    user += usize::from(e1 & USER != 0);
+                }
+            }
+        }
+    }
+    (small, huge, user)
 }
 
 /// Physical address of the active top-level table (for diagnostics).

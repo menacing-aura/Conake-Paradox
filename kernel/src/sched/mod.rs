@@ -613,6 +613,27 @@ pub fn thread_entry(entry: usize, arg: usize) -> ! {
 /// The idle thread's loop: reclaim exited threads, then halt until the next
 /// interrupt. The timer IRQ switches away whenever another thread is ready.
 pub fn run_idle() -> ! {
+    // PDX-008H: leave the bootstrap stack for a guarded kernel stack so the
+    // bootstrap stack can be reclaimed. The idle thread keeps it forever.
+    let stack = KernelStack::new().unwrap_or_else(|error| panic!("idle stack: {error:?}"));
+    let top = stack.top();
+    {
+        let mut guard = SCHEDULER.lock();
+        if let Some(idle) = guard
+            .as_mut()
+            .and_then(|scheduler| scheduler.threads[0].as_mut())
+        {
+            idle._stack = Some(stack);
+        }
+    }
+    // SAFETY: `top` belongs to a mapped stack owned by the idle thread for
+    // the rest of the kernel's life; nothing on the bootstrap stack is used
+    // after this call.
+    unsafe { arch::switch_stack_and_call(top, idle_loop) }
+}
+
+extern "C" fn idle_loop() -> ! {
+    crate::memory::kspace::reclaim_boot_stack();
     loop {
         reap();
         arch::wait_for_interrupt();

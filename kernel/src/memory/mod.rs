@@ -22,18 +22,38 @@ use crate::sync::IrqLock;
 use frame::{FrameAllocator, FrameStats, PhysFrame, FRAME_SIZE};
 use map::{MapError, MemoryMap, RegionKind, RegionList};
 
+pub mod kspace;
+
 /// Physical-memory window: how the kernel reaches physical address P.
 ///
-/// Today P is reachable at virtual P for P < 1 GiB (the bootstrap identity
-/// map). The planned direct map changes only `PHYS_WINDOW_OFFSET` and
-/// `PHYS_WINDOW_LIMIT`; page-table code and the allocator are unaffected.
-pub const PHYS_WINDOW_OFFSET: u64 = 0;
-pub const PHYS_WINDOW_LIMIT: u64 = vm::BOOTSTRAP_IDENTITY_END;
+/// Early boot: P at virtual P for P < 1 GiB (the bootstrap identity map).
+/// After the PDX-008H switch (`kspace::harden`): P at
+/// `kspace::DIRECT_MAP_BASE + P` for RAM below the direct-map limit. Only the
+/// window moves; page-table code and the allocator are unaffected.
+static PHYS_WINDOW_OFFSET: AtomicU64 = AtomicU64::new(0);
+static PHYS_WINDOW_LIMIT: AtomicU64 = AtomicU64::new(vm::BOOTSTRAP_IDENTITY_END);
+
+/// Current (offset, limit) of the physical window.
+pub fn phys_window() -> (u64, u64) {
+    (
+        PHYS_WINDOW_OFFSET.load(Ordering::Relaxed),
+        PHYS_WINDOW_LIMIT.load(Ordering::Relaxed),
+    )
+}
+
+/// Move the window (only `kspace` calls this, right after its CR3 switch).
+fn set_phys_window(offset: u64, limit: u64) {
+    PHYS_WINDOW_OFFSET.store(offset, Ordering::Relaxed);
+    PHYS_WINDOW_LIMIT.store(limit, Ordering::Relaxed);
+}
 
 /// Map a physical range to a kernel pointer, if it lies inside the window.
+/// After PDX-008H the window covers RAM-type regions only; callers pass
+/// frames they own (page tables, allocator frames), never MMIO.
 pub fn phys_to_virt(phys: u64, len: u64) -> Option<*mut u8> {
     let end = phys.checked_add(len)?;
-    (end <= PHYS_WINDOW_LIMIT).then(|| (PHYS_WINDOW_OFFSET + phys) as *mut u8)
+    let (offset, limit) = phys_window();
+    (end <= limit).then(|| (offset + phys) as *mut u8)
 }
 
 static FRAMES: IrqLock<FrameAllocator> = IrqLock::new(FrameAllocator::new());
@@ -63,7 +83,7 @@ pub fn free_frame(frame: PhysFrame) -> Result<(), frame::FreeError> {
 
 /// Frame for a page table: must be reachable through the physical window.
 pub fn allocate_page_table_frame() -> Option<PhysFrame> {
-    FRAMES.lock().allocate_below(PHYS_WINDOW_LIMIT)
+    FRAMES.lock().allocate_below(phys_window().1)
 }
 
 static USABLE_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

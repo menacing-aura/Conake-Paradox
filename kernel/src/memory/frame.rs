@@ -182,6 +182,28 @@ impl FrameAllocator {
         Ok(())
     }
 
+    /// PDX-008H: return a boot-only range (`kind` regions inside
+    /// `[start, end)`) to the pool. Returns the number of frames added.
+    pub fn reclaim(&mut self, kind: RegionKind, start: u64, end: u64) -> usize {
+        let mut ranges = [(0u64, 0u64); 4];
+        let count = self.map.reclaim(kind, start, end, &mut ranges);
+        let mut added = 0;
+        for &(first, last) in &ranges[..count] {
+            let first = first.div_ceil(FRAME_SIZE);
+            let last = last.min(MAX_TRACKED_PHYS) / FRAME_SIZE;
+            for frame in first..last {
+                if !self.is_free(frame as usize) {
+                    self.set_free(frame as usize);
+                    self.allocatable += 1;
+                    self.free += 1;
+                    added += 1;
+                }
+            }
+        }
+        self.next_word = 0;
+        added
+    }
+
     /// True when `frame` is in the pool (free or allocated) by construction.
     pub fn is_allocatable(&self, frame: PhysFrame) -> bool {
         frame.start() < MAX_TRACKED_PHYS && self.map.is_usable_range(frame.start(), frame.end())

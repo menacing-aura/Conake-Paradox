@@ -123,7 +123,7 @@ enum Expect {
 }
 
 fn attack() -> i32 {
-    let cases: [(&str, &str, Expect); 13] = [
+    let cases: [(&str, &str, Expect); 15] = [
         (
             "kernel-read",
             "read kernel image 0x100000",
@@ -153,6 +153,16 @@ fn attack() -> i32 {
         ("heap-limit", "grow heap past the limit", Expect::Status(0)),
         ("spawn-bomb", "exceed the process limit", Expect::Status(0)),
         ("crash", "null dereference", Expect::Crash(14)),
+        (
+            "direct-map",
+            "read the kernel direct map 0xffff800000100000",
+            Expect::Crash(14),
+        ),
+        (
+            "old-identity",
+            "read retired identity address 0x30000000",
+            Expect::Crash(14),
+        ),
     ];
     let mut failures = 0;
     for (kind, what, expect) in cases {
@@ -240,6 +250,8 @@ fn action(kind: &str) -> i32 {
             }
             "spawn-bomb" => spawn_bomb(),
             "crash" => ptr::read_volatile(ptr::null::<u64>()) as i32,
+            "direct-map" => ptr::read_volatile(0xffff_8000_0010_0000u64 as *const u64) as i32,
+            "old-identity" => ptr::read_volatile(0x3000_0000 as *const u64) as i32,
             _ => 2,
         }
     }

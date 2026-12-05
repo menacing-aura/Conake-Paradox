@@ -34,7 +34,8 @@ FAULTS = re.compile(
 # writing a read-only page, and fetching instructions from an NX page.
 EXPECTED_FAULTS = {
     "S": ("14", "0x5", "0x100000"),
-    "L": ("14", "0x5", "0xb8000"),
+    # PDX-008H: VGA's identity address is no longer mapped at all.
+    "L": ("14", "0x4", "0xb8000"),
     "X": ("14", "0x15", "0x8000001000"),
     "W": ("14", "0x7", "0x8000000000"),
     "U": ("6", None, None),
@@ -64,7 +65,7 @@ def check_user_log(output, kernel_root, user_fault):
         if any(value == 0 or value & 0xfff for value in values) or values[0] == values[1]:
             raise RuntimeError(f"expected distinct aligned {field} for A and B")
         if index == 4 and kernel_root in values:
-            raise RuntimeError("a user process used the bootstrap kernel CR3")
+            raise RuntimeError("a user process used the kernel CR3")
 
     if output.count("[paradox] process test: user/kernel mappings: PASS\n") != 1:
         raise RuntimeError("missing user/kernel mapping checks")
@@ -116,6 +117,11 @@ def check_processes(monitor, serial, user_fault):
     if not root:
         raise RuntimeError("missing bootstrap CR3 or paging protection checks")
     kernel_root = int(root[1], 16)
+    # PDX-008H: the kernel switches from the bootstrap root to its own root
+    # before any process exists; idle must resume on that one.
+    hardened = re.search(r"^\[paradox\] address space: kernel root (0x[0-9a-f]+);", output, re.MULTILINE)
+    if hardened:
+        kernel_root = int(hardened[1], 16)
     check_user_log(output, kernel_root, user_fault)
 
     pdx003.wait_for_halt(monitor, interrupts_enabled=True)
@@ -124,7 +130,7 @@ def check_processes(monitor, serial, user_fault):
     )
     restored_root = re.search(r"\bCR3=([0-9a-fA-F]+)\b", registers)
     if not restored_root or int(restored_root[1], 16) != kernel_root:
-        raise RuntimeError("idle did not resume on the bootstrap kernel CR3")
+        raise RuntimeError("idle did not resume on the kernel CR3")
 
     pdx003.send_key(monitor, "a", down=True)
     expect(monitor, serial, position, r"\[paradox\] key: A")
