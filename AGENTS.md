@@ -27,7 +27,8 @@ The long-term target is an independent Paradox kernel, Paradox userspace, Parado
 
 ## Current state
 
-Current kernel version: **v0.0.1**. PDX-003 is manager-approved in QEMU; PDX-004 memory management is now READY.
+Current kernel version is **v0.0.1**. PDX-004 is integrated, and the PDX-005
+heap branch awaits project review.
 
 The repository currently contains:
 
@@ -38,6 +39,8 @@ The repository currently contains:
 - Kernel panic handler.
 - BIOS GRUB/Multiboot2 boot image, COM1 logging, and VGA text output.
 - Kernel GDT/TSS, IDT, legacy PIC/PIT, and PS/2 keyboard IRQs.
+- Physical frame allocation and 4 KiB virtual memory mappings.
+- A fixed kernel heap with Rust `alloc` support on the PDX-005 branch.
 - A custom linker script.
 - Rust bare-metal target configuration for `x86_64-unknown-none`.
 
@@ -103,9 +106,10 @@ Acceptance gate:
 
 #### PDX-004 — Physical + virtual memory managers
 - **Owner:** Hark
-- **Status:** APPROVED — QEMU evidence and memory architecture reviewed; ready for integration and PDX-005
+- **Status:** APPROVED AND INTEGRATED — regression suite passed in QEMU
 - **Branch:** `agent/hark/pdx-004-memory`
 - **Base:** `dev/paradox-kernel-current` @ `eca4108`
+- **Integration tip:** `dev/paradox-kernel-current` @ `258596562f5adeb2aece1f7a7f1f356ac5274cb7`
 
 Goal:
 - consume the boot-provided memory map correctly
@@ -121,9 +125,10 @@ Acceptance gate:
 - assumptions about the boot memory map are documented
 
 #### PDX-005 — Kernel heap
-**Owner:** Codex  
-**Status:** READY AFTER PDX-004 INTEGRATION (interfaces listed in docs/memory.md)  
-**Planned branch:** `agent/codex/pdx-005-kernel-heap`
+- **Owner:** Codex
+- **Status:** QEMU VERIFIED — pending project review
+- **Branch:** `agent/codex/pdx-005-kernel-heap`
+- **Base:** `dev/paradox-kernel-current` @ `258596562f5adeb2aece1f7a7f1f356ac5274cb7`
 
 Goal:
 - build a kernel heap on top of the verified memory-management layer
@@ -430,6 +435,84 @@ Recommended next step:
   WRITABLE only (NX). Then schedule the real-hardware validation milestone.
 ```
 
+```text
+Milestone: PDX-005 — Kernel heap
+Branch: agent/codex/pdx-005-kernel-heap
+Base: dev/paradox-kernel-current @ 258596562f5adeb2aece1f7a7f1f356ac5274cb7
+Head commit: e9be53865195248393fccc19fdf285c3ea301f9f (verified implementation)
+  The following commit records this handoff. Use git rev-parse HEAD on the branch
+  for the tip including the handoff.
+Implemented:
+  - Stable no_std GlobalAlloc for Box, Vec, String, and other alloc clients.
+  - Fixed 1 MiB heap at 0xffff_d000_0000_0000..0xffff_d000_0010_0000.
+  - 256 distinct 4 KiB frames from PDX-004 mapped RW, NX, and supervisor-only.
+    Boot zeroes the heap before enabling allocator clients. Failed setup
+    unmaps installed leaves and returns the data frames to PDX-004.
+Allocator design:
+  - A static 8 KiB bitmap tracks 16-byte granules. Aligned first fit reserves
+    a contiguous run and deallocation clears the bits for the original layout.
+    Adjacent free granules are immediately available for larger requests.
+  - The existing IrqLock serializes metadata access. A failed request returns
+    null. Fallible callers can recover and infallible Rust allocations panic.
+  - Design and constraints are in docs/heap.md.
+Build commands:
+  cargo fmt --check
+  cargo build
+  cargo build --release
+  cargo clippy
+  cargo clippy --all-features -- -D warnings
+  cargo clippy --release --all-features -- -D warnings
+Test commands:
+  for profile in debug release; do
+      tools/build-image.sh "$profile"
+      tools/test-boot.sh
+      tools/test-interrupts.py
+      tools/test-memory.py
+      tools/test-heap.py
+      tools/build-image.sh "$profile" --fatal
+      tools/test-interrupts.py --fatal
+      tools/build-image.sh "$profile" --memory-fault
+      tools/test-memory.py --unmapped-fault
+      tools/build-image.sh "$profile" --heap-oom
+      tools/test-heap.py --oom
+  done
+Observed results (2026-12-05):
+  - Rust 1.100.1 stable and QEMU 8.2.2 (TCG, BIOS pc) on x86_64 Ubuntu.
+    Formatting, debug/release builds, and Clippy passed without warnings.
+  - The PDX-002 boot, PDX-003 interrupts/keyboard and fatal #GP, PDX-004
+    memory and unmapped-page #PF, and PDX-005 heap and OOM halt tests passed
+    in both profiles. PDX-004 normal memory tests covered 128 MiB, 2 GiB,
+    and 5 GiB. The heap runner verified CR0.WP and EFER.NXE after setup.
+  - At boot each heap leaf had the required flags and a distinct backing
+    frame. Tests covered Box, Vec growth, String, aligned allocation,
+    zeroed reuse, reuse of adjacent frees, 256 seeded stress operations
+    with data and overlap checks, a full 1 MiB request, and OOM recovery.
+  - The OOM ISO requested 1048577 bytes and reached HLT with IF=0, with
+    no QEMU reset or CPU exception.
+Observed serial output:
+  [paradox] heap: ready 0xffffd00000000000-0xffffd00000100000 (256 pages, RW, NX, supervisor)
+  [paradox] heap test: mappings: PASS
+  [paradox] heap test: alloc types: PASS
+  [paradox] heap test: reuse: PASS
+  [paradox] heap test: stress: PASS
+  [paradox] heap test: large + OOM recovery: PASS
+  [paradox] heap test: PASS
+  Deliberate OOM then printed a KERNEL PANIC and:
+  memory allocation of 1048577 bytes failed
+Known limitations and hardware assumptions:
+  The fixed heap retains its data frames and can fragment. PDX-004 retains
+  intermediate page tables even when setup rolls back. The boot-time heap
+  tests run on the single bootstrap CPU. Verification covers BIOS QEMU only.
+  NX applies at heap virtual addresses. Frames below 1 GiB still have the
+  existing RWX supervisor identity alias until the address space migration.
+Files changed:
+  kernel/Cargo.toml, kernel/src/main.rs, kernel/src/heap/{mod.rs,selftest.rs},
+  tools/{build-image.sh,test-heap.py,test-interrupts.py}, docs/heap.md,
+  README.md, AGENTS.md
+Recommended next step:
+  Manager review of the heap branch and its QEMU evidence.
+```
+
 ### Coordination rules
 
 1. Work from the latest verified predecessor milestone.
@@ -488,6 +571,9 @@ The project manager will review the actual branch before marking the next task R
 │       ├── boot/
 │       │   ├── mod.rs
 │       │   └── multiboot2.rs  # boot-protocol adapter -> Paradox RegionList
+│       ├── heap/
+│       │   ├── mod.rs         # fixed mapped heap and GlobalAlloc
+│       │   └── selftest.rs    # boot heap checks and deliberate OOM
 │       ├── keyboard.rs
 │       ├── main.rs
 │       ├── memory/
@@ -500,11 +586,13 @@ The project manager will review the actual branch before marking the next task R
 │       ├── sync.rs            # interrupt-safe spin lock
 │       └── vga.rs
 ├── docs/
+│   ├── heap.md                # PDX-005 heap design, bounds, and tests
 │   └── memory.md              # PDX-004 design, migration plan, assumptions
 ├── tools/
 │   ├── build-image.sh
 │   ├── run-qemu.sh
 │   ├── test-boot.sh
+│   ├── test-heap.py
 │   ├── test-interrupts.py
 │   └── test-memory.py
 ├── .gitignore
@@ -593,7 +681,7 @@ Do not jump directly to a fake desktop UI and describe it as an operating system
 
 ## Near-term milestone
 
-The PDX-003 reference boot flow is:
+The PDX-005 reference boot flow is:
 
 ```text
 QEMU starts
@@ -605,6 +693,8 @@ kernel entry point executes
 debug output is visible
    ↓
 IDT loads and breakpoint returns
+   ↓
+memory management and the heap initialize and pass their self-tests
    ↓
 timer and keyboard IRQs wake the CPU from HLT
 ```
@@ -622,6 +712,8 @@ cargo build
 tools/build-image.sh
 tools/test-boot.sh
 tools/test-interrupts.py
+tools/test-memory.py
+tools/test-heap.py
 ```
 
 If the build process changes, update both `README.md` and this file when appropriate.
@@ -752,11 +844,11 @@ Do not weaken memory safety or privilege boundaries merely to make a demo easier
 
 Default branch: `main`
 
-`dev/paradox-kernel-current` carries the original PDX-002 and PDX-003 commits.
-Manager approval is complete. Use the latest tip of `dev/paradox-kernel-current`
-as the approved development base for PDX-004 and later kernel milestone branches
-until a newer integration base is approved. Keep the Hark and Codex milestone
-branches as historical references.
+`dev/paradox-kernel-current` carries the original PDX-002 through PDX-004
+commits. Its verified PDX-004 tip is
+`258596562f5adeb2aece1f7a7f1f356ac5274cb7`. Use the approved integration tip
+for new kernel milestone branches. Keep the Hark and Codex milestone branches
+as historical references.
 
 Treat `main` as the stable integration branch.
 
