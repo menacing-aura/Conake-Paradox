@@ -3,6 +3,7 @@ ENTRY(_paradox_boot32)
 SECTIONS
 {
     . = 1M;
+    __paradox_kernel_start = .;
 
     /* Multiboot2 header first so it lands within the first 32 KiB of the file. */
     .boot : ALIGN(8)
@@ -13,7 +14,9 @@ SECTIONS
 
     .text : ALIGN(4K)
     {
+        __paradox_text_start = .;
         *(.text .text.*)
+        __paradox_text_end = .;
     }
 
     .rodata : ALIGN(4K)
@@ -23,6 +26,7 @@ SECTIONS
 
     .data : ALIGN(4K)
     {
+        __paradox_writable_start = .;
         *(.data .data.*)
     }
 
@@ -31,6 +35,9 @@ SECTIONS
         *(COMMON)
         *(.bss .bss.*)
     }
+
+    . = ALIGN(4K);
+    __paradox_kernel_end = .;
 
     /DISCARD/ :
     {

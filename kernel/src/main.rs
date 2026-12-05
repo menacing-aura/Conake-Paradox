@@ -1,8 +1,18 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod arch;
+mod boot;
+mod heap;
+mod keyboard;
+mod memory;
+mod process;
+mod sched;
 mod serial;
+mod sync;
+mod syscall;
 mod vga;
 
 use core::fmt::Write;
@@ -27,15 +37,79 @@ pub extern "C" fn _start() -> ! {
     vga::write_line(0, "CONAKE PARADOX OS", vga::Color::Cyan);
     vga::write_line(2, "Paradox Kernel v0.0.1", vga::Color::LightGray);
     vga::write_line(4, "Kernel entered successfully.", vga::Color::LightGreen);
-    vga::write_line(
-        6,
-        "Next: boot protocol, interrupts, memory.",
-        vga::Color::DarkGray,
-    );
+    vga::write_line(6, "Interrupt diagnostics on COM1.", vga::Color::DarkGray);
     serial::write_str("[paradox] VGA text output written\n");
 
-    serial::write_str("[paradox] halting\n");
-    arch::x86_64::halt_forever()
+    // SAFETY: the trampoline enters once with interrupts disabled on the
+    // bootstrap CPU. COM1 is ready.
+    unsafe { arch::x86_64::init_interrupts() };
+
+    // Memory management runs after the IDT is live so any fault is diagnosed,
+    // and before interrupts are enabled.
+    match memory::init(magic, info) {
+        Ok(summary) => {
+            memory::run_selftest();
+            let mut line = [0u8; 40];
+            let text = format_usable(&mut line, summary.usable);
+            vga::write_line(8, text, vga::Color::DarkGray);
+        }
+        Err(error) => panic!("memory init failed: {error:?}"),
+    }
+
+    #[cfg(feature = "test-unmapped-access")]
+    memory::selftest::touch_unmapped_scratch();
+
+    // SAFETY: PDX-004 initialized the frame allocator and paging. This is the
+    // only caller, on the bootstrap CPU before interrupts or heap users exist.
+    unsafe { heap::init() }.unwrap_or_else(|error| panic!("heap init failed: {error:?}"));
+    heap::selftest::run();
+
+    #[cfg(feature = "test-heap-oom")]
+    heap::selftest::trigger_oom();
+
+    // The bootstrap context becomes the idle thread. Test threads start
+    // running on the first timer tick after interrupts are enabled.
+    sched::init();
+    spawn_or_panic("sched-test", scheduler_and_process_tests);
+    #[cfg(feature = "test-stack-overflow")]
+    spawn_or_panic("overflow", sched::selftest::overflow);
+
+    serial::write_str("[paradox] idle: interrupts enabled\n");
+    sched::run_idle()
+}
+
+fn scheduler_and_process_tests(arg: usize) {
+    sched::selftest::run(arg);
+    if !cfg!(feature = "test-stack-overflow") {
+        process::demo::run();
+    }
+}
+
+fn spawn_or_panic(name: &'static str, entry: sched::ThreadEntry) {
+    if let Err(error) = sched::spawn(name, entry, 0) {
+        panic!("spawn {name} failed: {error:?}");
+    }
+}
+
+/// "Memory: N MiB usable" without a heap.
+fn format_usable(buffer: &mut [u8; 40], usable: u64) -> &str {
+    struct Cursor<'a> {
+        buffer: &'a mut [u8],
+        len: usize,
+    }
+    impl Write for Cursor<'_> {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            let end = self.len + text.len();
+            let slot = self.buffer.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+            slot.copy_from_slice(text.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+    let mut cursor = Cursor { buffer, len: 0 };
+    let _ = write!(cursor, "Memory: {} MiB usable.", usable >> 20);
+    let len = cursor.len;
+    core::str::from_utf8(&buffer[..len]).unwrap_or("Memory: online.")
 }
 
 #[panic_handler]

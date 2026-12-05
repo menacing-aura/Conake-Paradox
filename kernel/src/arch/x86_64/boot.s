@@ -157,12 +157,22 @@ paradox_mb2_info:
 
 .section .bss.boot, "aw", @nobits
 .balign 4096
+# Bootstrap page tables and stack bounds are exported so the PDX-004 memory
+# manager can reserve them explicitly (they are also inside the kernel image).
+.global paradox_boot_page_tables_start
+.global paradox_boot_page_tables_end
+.global paradox_boot_stack_bottom
+.global paradox_boot_stack_top
+paradox_boot_page_tables_start:
 boot_p4:
     .skip 4096
 boot_p3:
     .skip 4096
 boot_p2:
     .skip 4096
+paradox_boot_page_tables_end:
+paradox_boot_stack_bottom:
 boot_stack_bottom:
     .skip 65536
+paradox_boot_stack_top:
 boot_stack_top:

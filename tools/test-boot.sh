@@ -18,7 +18,11 @@ qemu-system-x86_64 \
     -serial "file:$SERIAL" \
     -monitor "unix:$MON,server,nowait" &
 QEMU_PID=$!
-trap 'kill $QEMU_PID 2>/dev/null || true' EXIT
+stop_qemu() {
+    kill "$QEMU_PID" 2>/dev/null || true
+    wait "$QEMU_PID" 2>/dev/null || true
+}
+trap stop_qemu EXIT
 
 sleep "$BOOT_WAIT"
 
@@ -54,10 +58,12 @@ for r in range(25):
     line = data[r*160:(r+1)*160:2]
     rows.append("".join(chr(b) if 32 <= b < 127 else " " for b in line).rstrip())
 open(txtpath, "w").write("\n".join(rows) + "\n")
-send("quit")
+sock.close()
 PY
 
-wait $QEMU_PID 2>/dev/null || true
+# Stop QEMU directly after the dump. The HMP session can close before a
+# queued `quit` has been processed.
+stop_qemu
 trap - EXIT
 
 echo "----- COM1 serial ($SERIAL) -----"; tr -d '\r' < "$SERIAL"
@@ -67,7 +73,7 @@ echo "-----"
 fail=0
 grep -q "\[paradox\] _start() reached" "$SERIAL" || { echo "FAIL: serial missing _start() marker"; fail=1; }
 grep -q "multiboot2 magic=0x36d76289" "$SERIAL"   || { echo "FAIL: serial missing multiboot2 magic"; fail=1; }
-grep -q "\[paradox\] halting" "$SERIAL"           || { echo "FAIL: serial missing halt marker"; fail=1; }
+grep -q "\[paradox\] idle: interrupts enabled" "$SERIAL" || { echo "FAIL: serial missing idle marker"; fail=1; }
 grep -q "CONAKE PARADOX OS" "$OUT/vga.txt"        || { echo "FAIL: VGA missing banner"; fail=1; }
 grep -q "Kernel entered successfully." "$OUT/vga.txt" || { echo "FAIL: VGA missing entry line"; fail=1; }
 

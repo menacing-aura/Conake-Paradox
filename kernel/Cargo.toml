@@ -4,6 +4,16 @@ version = "0.0.1"
 edition = "2021"
 publish = false
 
+[features]
+test-user-fault = []
+test-fatal-exception = []
+# PDX-004: read an unmapped page after the memory self-test (expects #PF).
+test-unmapped-access = []
+# PDX-005: force a Rust allocation failure after the heap self-test.
+test-heap-oom = []
+# PDX-006: overflow a kernel thread stack into its guard page (expects #DF).
+test-stack-overflow = []
+
 [[bin]]
 name = "paradox-kernel"
 path = "src/main.rs"
