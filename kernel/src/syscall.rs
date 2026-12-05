@@ -99,15 +99,6 @@ pub(crate) fn user_fault(frame: &InterruptFrame, fault_address: Option<u64>) -> 
     sched::exit()
 }
 
-pub(crate) fn bad_return(frame: &InterruptFrame) -> ! {
-    let (pid, tid) = current_ids();
-    sched::print_line(format_args!(
-        "[paradox] process rejected return: pid={pid} tid={tid} vector={} rip={:#x} rsp={:#x}",
-        frame.vector, frame.rip, frame.rsp,
-    ));
-    sched::exit()
-}
-
 fn current_ids() -> (u64, u64) {
     let process = sched::current_process().expect("user fault without a process");
     (process.id(), sched::current_id())

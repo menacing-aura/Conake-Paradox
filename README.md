@@ -4,7 +4,7 @@ Conake Paradox OS is a private, experimental operating system built from scratch
 
 It is **not a Linux distribution**. The project starts with an independent x86_64 kernel and will grow into its own userspace, graphics stack, package format, app platform, and Paradox Shell.
 
-## Current milestone — PDX-006
+## Current milestone — PDX-007
 
 - [x] Freestanding Rust kernel source
 - [x] VGA text output primitive
@@ -17,7 +17,9 @@ It is **not a Linux distribution**. The project starts with an independent x86_6
 - [x] Boot memory map, physical frame allocator, 4 KiB virtual map/unmap, tested in QEMU (see docs/memory.md)
 - [x] Kernel heap and Rust `alloc` support, tested in QEMU (see [heap design](docs/heap.md))
 - [x] Preemptive round-robin scheduler and kernel threads with guarded stacks, tested in QEMU (see [scheduler design](docs/scheduler.md))
-- [ ] Userspace + syscalls
+- [x] Process abstraction, separate P4 address spaces, and ring-3 threads
+- [x] TSS RSP0 switching, CR3 switching, syscall ABI, pointer validation
+- [x] Intentional userspace fault isolation in QEMU (see [process model](docs/processes.md), [syscall ABI](docs/syscalls.md))
 - [ ] Graphical compositor
 - [ ] Paradox Hub app store
 
@@ -52,7 +54,7 @@ tools/run-qemu.sh                # VGA window + COM1 on this terminal
 tools/run-qemu.sh --headless      # COM1 output in the terminal
 ```
 
-## Verify PDX-002 through PDX-006
+## Verify PDX-002 through PDX-007
 
 Run the boot, interrupt, memory, heap, and separate failure-path checks against
 both profiles.
@@ -80,6 +82,10 @@ for profile in debug release; do
     tools/test-heap.py --oom
     tools/build-image.sh "$profile" --stack-overflow
     tools/test-scheduler.py --stack-overflow
+    tools/build-image.sh "$profile"
+    tools/test-processes.py
+    tools/build-image.sh "$profile" --user-fault
+    tools/test-processes.py --user-fault
 done
 ```
 

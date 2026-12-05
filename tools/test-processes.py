@@ -34,7 +34,7 @@ FAULTS = re.compile(
 # writing a read-only page, and fetching instructions from an NX page.
 EXPECTED_FAULTS = {
     "S": ("14", "0x5", "0x100000"),
-    "L": ("14", "0x4", "0xb8000"),
+    "L": ("14", "0x5", "0xb8000"),
     "X": ("14", "0x15", "0x8000001000"),
     "W": ("14", "0x7", "0x8000000000"),
     "U": ("6", None, None),

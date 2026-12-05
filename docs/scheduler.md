@@ -1,8 +1,8 @@
-# Paradox scheduler and kernel threads (PDX-006)
+# Paradox scheduler and kernel threads (PDX-006 + PDX-007)
 
-Status: implemented and tested in QEMU (`-machine pc`, BIOS, one CPU) in debug
-and release. Not tested on real hardware. No processes, user mode, or
-syscalls (PDX-007).
+Status: PDX-006 implemented and tested in QEMU (`-machine pc`, BIOS, one CPU)
+in debug and release. PDX-007 adds process/thread integration and ring-3
+execution. Not tested on real hardware.
 
 ## Model
 

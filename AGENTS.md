@@ -837,6 +837,10 @@ tools/test-boot.sh
 tools/test-interrupts.py
 tools/test-memory.py
 tools/test-heap.py
+tools/test-scheduler.py
+tools/test-processes.py
+tools/build-image.sh debug --user-fault
+python3 tools/test-processes.py --user-fault
 ```
 
 If the build process changes, update both `README.md` and this file when appropriate.
