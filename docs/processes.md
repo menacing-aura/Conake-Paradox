@@ -19,7 +19,7 @@ The initial fixed-layout process image is:
 
 | Address | Size | Mapping |
 |---|---:|---|
-| `0x0000008000000000` | 4 KiB | executable, ring 3, read/execute, NX |
+| `0x0000008000000000` | 4 KiB | ring 3, read/execute, NX clear |
 | `0x0000008000001000` | 4 KiB | data, ring 3, read/write, NX |
 | `0x0000008000002000` | 4 KiB | unmapped guard |
 | `0x0000008000003000` | 4 KiB | user stack, read/write, NX |
