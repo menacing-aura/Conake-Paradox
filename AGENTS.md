@@ -134,6 +134,48 @@ Acceptance gate:
 - out-of-memory behavior fails safely
 - no `std` dependency is introduced
 
+### Critic review backlog — Grok review notes
+
+These items come from the designated adversarial review of the Paradox architecture. Treat them as constraints and future fix requirements, not as proof of bugs unless verified against code/tests.
+
+#### Must influence PDX-003
+- Do not treat QEMU success as proof of hardware correctness.
+- Exception handling must fail cleanly and produce useful diagnostics instead of triple-faulting.
+- Keep interrupt-controller design replaceable; do not hard-wire later architecture around one QEMU-friendly assumption.
+- Test debug and release behavior.
+- Preserve COM1 as an early diagnostic path.
+- Begin documenting assumptions that may differ on real hardware.
+
+#### Must influence PDX-004
+- Introduce a clean internal boot/memory-map abstraction so the rest of the kernel does not become permanently Multiboot2-shaped.
+- Define the migration plan away from the temporary 0..1 GiB identity map.
+- Decide deliberately how 4 KiB and large pages will be used; do not default blindly to one size.
+- Ensure reserved/kernel/boot regions cannot enter the free-frame allocator.
+- Treat memory-management invariants as part of the security model, not just allocator mechanics.
+- Plan real-hardware testing once exceptions and basic frame allocation are reliable.
+
+#### Must influence PDX-006 / PDX-007
+- Write down the intended process model before the scheduler/process implementation hardens.
+- Define syscall philosophy and ABI goals early enough to avoid accidental permanent interfaces.
+- Treat user/kernel isolation and privilege boundaries as design constraints from the start.
+- Avoid deferring security decisions until after userspace is already entrenched.
+
+#### Long-term constraints
+- GRUB + Multiboot2 are temporary boot mechanisms, not the permanent Paradox internal ABI.
+- Do not design `.pdx`, Paradox Hub, or high-level app security as finalized contracts before a real userspace executable/process model exists.
+- Break the post-PDX-008 roadmap into bounded milestones rather than treating storage, USB, PCI, networking, audio, graphics, compositor, shell, and apps as one generic phase.
+- Paradox Mode remains a product-layer goal and must not distort kernel architecture prematurely.
+- Maintain ruthless distinction between compiled, QEMU-tested, real-hardware-tested, and production-ready.
+- Large AI-generated kernel changes require adversarial review; code is assumed unproven until tested.
+
+#### Real-hardware checkpoint
+Do not wait until the desktop exists. After PDX-003 and a basic verified PDX-004 frame allocator are stable, schedule an explicit hardware-validation milestone on a sacrificial supported machine before deeper hardware assumptions spread.
+
+#### Current critic verdict
+**SHAKY BUT FIXABLE**
+
+Reason retained for context: the existing boot milestone is real, but the distance between the current kernel and the long-term desktop vision is enormous. The project remains credible only if the "one real layer before the next five" rule continues to govern implementation.
+
 ### Handoffs
 
 ```text
