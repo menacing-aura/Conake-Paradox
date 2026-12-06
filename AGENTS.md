@@ -30,7 +30,8 @@ The long-term target is an independent Paradox kernel, Paradox userspace, Parado
 Current kernel version is **v0.0.1**. PDX-002 through PDX-008 are approved
 and integrated in `dev/paradox-kernel-current` (`1e47ed1`). PDX-008H has
 manager approval for QEMU. The real-hardware checkpoint is pending.
-PDX-009 is on a separate branch based on that approved QEMU work.
+PDX-009 continues separately from the reviewed PDX-008M hardware-safety tip.
+The PDX-008M laptop checkpoint and MTRR preflight remain pending.
 
 The repository currently contains:
 
@@ -258,7 +259,8 @@ Next after PDX-008HH: PDX-008M (MAXPHYADDR, >4 GiB allocator, PAT), then integra
 
 #### PDX-008M — Memory + CPU platform modernization
 - **Owner:** Hark (assigned by the manager, 2026-12-05)
-- **Status:** QEMU PORTION IMPLEMENTED incl. the manager's amendment (A1-A16, 2026-12-05) — awaiting manager review. Not merged. Not hardware-tested. Do not merge into dev until PDX-008HH passes its real-hardware re-test on the i5-2520M and the manager reviews it; after PDX-008M review, a separate PDX-008M hardware ISO is prepared for a bounded memory smoke test.
+- **Status:** Software architecture review complete at `780eb44ed2e81887f753bed92ca79fccf85fe06f`. The first bounded physical run on the i5-2520M remains gated on MTRR preflight and uses the storage-free candidate.
+- **Hardware-safety candidate:** `agent/copilot/pdx-008m-hardware-safety`
 - **Branch:** `agent/hark/pdx-008m-memory-modernization`
 - **Base:** `agent/hark/pdx-008hh-higher-half-kernel` @ `b01c852`
 
@@ -275,9 +277,10 @@ torture tests, MEMINFO v3. Design: docs/memory.md (PDX-008M section).
 
 #### PDX-009 — Storage + block-device foundation
 - **Owner:** Codex
-- **Branch:** `agent/codex/pdx-009-storage`
-- **Base:** `agent/hark/pdx-008h-address-space-hardening` @ `38f8729f1aa86979ffa668df81d3be04f6cf8e03`
-- **Status:** APPROVED IN QEMU — storage abstraction, ATA PIO path, bounds/error handling, disposable-disk verification, and full regression evidence reviewed. DO NOT integrate until the PDX-008H real-hardware checkpoint is cleared.
+- **Branch:** `agent/codex/pdx-009-storage-008m`
+- **Base:** `agent/copilot/pdx-008m-hardware-safety` @ `780eb44ed2e81887f753bed92ca79fccf85fe06f`
+- **Source approval:** `fa0ea3308e4c9d7a9715550dbbb4943049e4ffb5` approves the original QEMU storage implementation.
+- **Integration gate:** The manager must clear the PDX-008M physical checkpoint before integrating the continuation.
 - **Goal:** provide kernel block I/O and a safe userspace metadata query.
 
 ### Critic review backlog — Grok review notes
@@ -1029,6 +1032,28 @@ Recommended next step: manager review; PDX-008HH hardware re-test on the
   i5-2520M; then a PDX-008M hardware ISO for a bounded memory smoke test.
 ```
 
+```text
+Milestone: PDX-009 — Storage continuation on PDX-008M
+Branch: agent/codex/pdx-009-storage-008m
+Base: 780eb44ed2e81887f753bed92ca79fccf85fe06f
+Transplants: a85dcdaf -> b554602, 159cd552 -> 7e1afdd, fa0ea330 -> ba80e73.
+Integration: ABI v3 and MEMINFO stay intact. STORAGE_INFO occupies slot 23.
+  ATA starts before checkpoint 7 and only probes under QEMU TCG. The
+  PDX-008M memory and hardware-checkpoint code remain as reviewed.
+Verification (2026-12-06): ran the README PDX-002 through PDX-009 matrix.
+  Kernel and userspace formatting, debug and release builds, and strict
+  Clippy passed. All 20 QEMU checks passed per profile with QEMU 8.2.2 TCG,
+  including the 16 GiB guest with 1 GiB capability and zero 1 GiB leaves.
+  Storage passed on the matching disk, with no disk, with a mismatched
+  signature, and with a matching disk and the hypervisor bit hidden.
+  Only LBAs 64 and 80–82 changed on the matching TCG test fixture.
+  Both the mismatched disk and the hardware-default simulation kept every
+  byte. A normal release ISO also detected the matching disk without writes.
+Hardware gate: MTRR preflight and the laptop checkpoint remain pending.
+  Use the storage-free PDX-008M candidate for that run. Integrate PDX-009
+  only after the manager clears the physical checkpoint.
+```
+
 ### Coordination rules
 
 1. Work from the latest verified predecessor milestone.
@@ -1400,10 +1425,10 @@ Do not weaken memory safety or privilege boundaries merely to make a demo easier
 Default branch: `main`
 
 `dev/paradox-kernel-current` carries PDX-002 through PDX-008 at
-`1e47ed139c2fe9f9bc5fd478470429246101fcce`. PDX-009 branches from the
-manager-approved PDX-008H QEMU tip. The manager must clear the PDX-008H
-real-hardware checkpoint before PDX-009 integration. Keep the Hark and Codex
-milestone branches as historical references.
+`1e47ed139c2fe9f9bc5fd478470429246101fcce`. PDX-009 continues from the
+reviewed PDX-008M hardware-safety tip. The manager must clear the PDX-008M
+real-hardware checkpoint before PDX-009 integration. Keep the milestone
+branches as historical references.
 
 Treat `main` as the stable integration branch.
 

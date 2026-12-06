@@ -76,9 +76,9 @@ with the 1 GiB-page CPU flag; add `--memory 16384:qemu64,+pdpe1gb` etc.).
 bit to exercise the safe mapping-only MMIO branch; it is a branch-safety
 simulation, not a substitute for real hardware validation.
 
-Real-hardware checkpoint (PDX-008H): see `docs/hardware-checkpoint.md` for
-the test images, USB writing, firmware settings, expected screens and the
-results form. Not yet performed on hardware.
+The physical PDX-008M checkpoint uses the storage-free candidate at
+`780eb44ed2e81887f753bed92ca79fccf85fe06f` after MTRR preflight. See
+`docs/hardware-checkpoint.md` for the runbook. Physical validation is pending.
 
 Run the boot, interrupts, memory, heap, scheduler, userspace, address-space,
 and storage checks against both profiles.
@@ -119,6 +119,7 @@ for profile in debug release; do
     tools/test-processes.py
     tools/test-memory-modern.py
     tools/test-memory-modern.py --bare-metal
+    tools/test-memory-modern.py --memory 16384:qemu64,+pdpe1gb
     tools/test-shell.py                  # PDX-008 interactive session, then shutdown
     tools/test-shell.py --reboot         # PDX-008 short session, then reboot
     tools/test-shell.py --bare-metal     # PDX-008H: no hypervisor bit, shutdown only halts
@@ -136,7 +137,9 @@ The PDX-009 storage runner generates a temporary raw ATA disk. It checks
 capacity, deterministic reads and write persistence, and verifies every
 untouched sector on the host after QEMU shuts down. A disk with an altered
 fixture signature must stay byte-for-byte unchanged. The runner exercises
-the shell's read-only `diskinfo` query with and without a disk.
+the shell's read-only `diskinfo` query with and without a disk. It also
+hides the hypervisor bit on a matching fixture to check that the
+hardware-default path skips ATA probing and leaves every sector intact.
 
 The PDX-008H address-space test checks that the kernel runs on its own root
 (kernel image linked in the higher half at `0xffffffff80100000` with the

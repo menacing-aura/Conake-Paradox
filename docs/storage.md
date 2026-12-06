@@ -1,8 +1,9 @@
 # Paradox block storage (PDX-009)
 
 PDX-009 provides synchronous block I/O on the QEMU PC reference machine.
-The storage branch is based on the approved PDX-008H QEMU work. Integration
-depends on the separate PDX-008H real-hardware checkpoint.
+The continuation is based on the reviewed PDX-008M hardware-safety candidate
+(`780eb44ed2e81887f753bed92ca79fccf85fe06f`). Storage integration is gated on
+the PDX-008M laptop checkpoint, including MTRR preflight.
 
 ## Kernel interface
 
@@ -44,22 +45,23 @@ busy, data-ready, and completion transitions. A timed-out channel returns
 command against an unfinished transfer. Device faults and command errors
 are reported separately.
 
-Floating status or an absent target leaves the registry empty. A packet
-device or unsupported geometry is logged and skipped. Discovery runs
-after the paging migration and boot scheduler/process checks. The normal
-boot path issues no media writes. PIO uses no MMIO mapping, so the kernel
-direct map, supervisor protections, and retired low identity range need
-no changes. [T13 ATA/ATAPI command set](https://read.seas.harvard.edu/cs161/2020/pdf/ata-atapi-8.pdf)
+Discovery runs after the paging migration and boot scheduler/process checks.
+The probe and fixture self-test run only when CPUID identifies QEMU TCG.
+The hardware-default path returns before accessing ATA ports and leaves
+the registry empty. Floating status or an absent target also leaves the
+registry empty. A packet device or unsupported geometry is logged and skipped.
+The normal boot path issues no media writes. PIO uses legacy port I/O and
+introduces no mappings in the kernel address space. [T13 ATA/ATAPI command set](https://read.seas.harvard.edu/cs161/2020/pdf/ata-atapi-8.pdf)
 
 The reference guest uses a BIOS PC configuration with legacy IDE enabled.
 The driver has no PCI enumeration, DMA, AHCI, NVMe, hotplug, or controller
 reset. The poll count gives a finite limit and does not specify a fixed
-wall-clock duration. Verification covers one QEMU ATA disk. The separate
-PDX-008H hardware boot should use its own approved branch.
+wall-clock duration. The physical PDX-008M checkpoint uses the storage-free
+hardware-safety candidate.
 
 ## Userspace metadata
 
-The shell's `diskinfo` builtin calls ABI v2 `STORAGE_INFO` (23), a
+The shell's `diskinfo` builtin calls ABI v3 `STORAGE_INFO` (23), a
 read-only metadata query documented in [syscalls.md](syscalls.md).
 The syscall copies a fixed 64-byte record after validating the entire
 writable output range. An absent index returns `ENODEV`. The metadata
@@ -68,7 +70,8 @@ Block I/O stays in the kernel.
 
 ## Disposable test image
 
-Run the disk-present, disk-absent, and fixture-mismatch checks in both profiles.
+Run the disk-present, disk-absent, fixture-mismatch, and hardware-default
+checks in both profiles.
 
 ```bash
 for profile in debug release; do
@@ -93,8 +96,11 @@ before writing any sector.
 | 63, 65, 79, 83 | Neighbors keep their initial bytes |
 
 After guest shutdown, the runner verifies every byte of the disk image.
-Only LBAs 64 and 80–82 may differ. A disk with an altered signature must
-keep every byte. The guest checks bounded request errors,
+Only LBAs 64 and 80–82 may differ on the matching TCG fixture. A disk with
+an altered signature must keep every byte. A second matching fixture boots
+with `-cpu qemu64,hypervisor=off` to exercise the hardware-default path.
+The runner requires the ATA-skip marker, an empty registry in `diskinfo`,
+and a byte-identical disk. The guest checks bounded request errors,
 repeated I/O, PIT progress and stable resource counts. With and without
 the disk, the runner also exercises `diskinfo`, rejects invalid metadata
 output buffers, checks process cleanup and reaches the shell prompt.

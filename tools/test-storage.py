@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify storage with a disposable disk, no disk, and a mismatched fixture."""
+"""Verify storage and the hardware-default probe gate with disposable QEMU disks."""
 
 import argparse
 import importlib.util
@@ -68,16 +68,18 @@ def verify_disk(path, original, *, expect_writes):
     if expect_writes:
         print("ok: four sectors persisted and every other sector stayed unchanged")
     else:
-        print("ok: mismatched fixture left the entire disk unchanged")
+        print("ok: the entire disk stayed unchanged")
 
 
-def verify_shell(guest, monitor, with_disk, matching_signature):
-    shell.check_session(guest, monitor, "storage")
+def verify_shell(guest, monitor, with_disk, matching_signature, bare_metal):
+    shell.check_session(guest, monitor, "bare-metal" if bare_metal else "storage")
     discovery = (
         f'[paradox] storage: ata-pio primary-master device=0 model="{MODEL}" '
         f"blocks={BLOCK_COUNT} block_size={BLOCK_SIZE} read_only=false flush=true"
     )
-    if not with_disk:
+    if bare_metal:
+        markers = ("[paradox] storage: ATA probe skipped outside QEMU TCG",)
+    elif not with_disk:
         markers = (
             "[paradox] storage: no ATA primary-master disk",
             "[paradox] storage test: skipped (no block device)",
@@ -94,6 +96,10 @@ def verify_shell(guest, monitor, with_disk, matching_signature):
             "[paradox] storage test: PASS",
         )
     lines = guest.kernel_log().splitlines()
+    if bare_metal:
+        storage_lines = [line for line in lines if line.startswith("[paradox] storage")]
+        if storage_lines != list(markers):
+            raise RuntimeError(f"hardware-default path unexpectedly ran storage: {storage_lines}")
     next_line = 0
     for marker in markers:
         try:
@@ -107,7 +113,7 @@ def verify_shell(guest, monitor, with_disk, matching_signature):
     diskinfo = (
         rf"\nDisk 0 \({MODEL}\), {BLOCK_COUNT} blocks x {BLOCK_SIZE} bytes, "
         r"read-write, flush supported\n"
-        if with_disk
+        if with_disk and not bare_metal
         else r"\nNo block devices detected\.\n"
     )
     for _ in range(3):
@@ -135,7 +141,7 @@ def verify_shell(guest, monitor, with_disk, matching_signature):
     guest.alive()
 
 
-def boot(iso, with_disk, *, matching_signature=True):
+def boot(iso, with_disk, *, matching_signature=True, bare_metal=False):
     with tempfile.TemporaryDirectory(prefix="paradox-storage-") as directory:
         work = Path(directory)
         com1 = work / "com1.log"
@@ -151,6 +157,7 @@ def boot(iso, with_disk, *, matching_signature=True):
             ]
         guest_process = subprocess.Popen([
             "qemu-system-x86_64", "-machine", "pc", "-m", "128M", "-smp", "1",
+            *(["-cpu", "qemu64,hypervisor=off"] if bare_metal else []),
             "-cdrom", str(iso), "-boot", "d", "-display", "none",
             "-no-reboot", "-no-shutdown", "-S",
             "-serial", f"file:{com1}", "-serial", f"file:{com2}",
@@ -167,15 +174,18 @@ def boot(iso, with_disk, *, matching_signature=True):
                     qmp.command(monitor, "qmp_capabilities")
                     qmp.command(monitor, "cont")
                     guest = shell.Guest(monitor, com1, com2)
-                    verify_shell(guest, monitor, with_disk, matching_signature)
-                    shell.check_power(guest, monitor, guest_process, reboot=False)
+                    verify_shell(guest, monitor, with_disk, matching_signature, bare_metal)
+                    if bare_metal:
+                        shell.check_bare_metal_shutdown(guest, monitor)
+                    else:
+                        shell.check_power(guest, monitor, guest_process, reboot=False)
                     monitor.write(b'{"execute":"quit"}\n')
                     monitor.flush()
                     status = guest_process.wait(timeout=5)
                     if status != 0:
                         raise RuntimeError(f"QEMU exited with status {status}")
             if with_disk:
-                verify_disk(disk, original, expect_writes=matching_signature)
+                verify_disk(disk, original, expect_writes=matching_signature and not bare_metal)
         except Exception:
             print("COM1 tail:\n" + qmp.serial_log(com1)[-2400:], file=sys.stderr)
             print("COM2 tail:\n" + qmp.serial_log(com2)[-1200:], file=sys.stderr)
@@ -199,6 +209,8 @@ def main():
             boot(iso, with_disk)
         print("Booting with an altered fixture signature")
         boot(iso, True, matching_signature=False)
+        print("Booting with a disposable disk and the hypervisor bit hidden")
+        boot(iso, True, bare_metal=True)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1

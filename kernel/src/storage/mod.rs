@@ -94,6 +94,13 @@ fn register(device: Arc<dyn BlockDevice>) -> Option<usize> {
 
 /// Probe the reference PC controller once after paging and scheduling are live.
 pub(crate) fn init() {
+    if !crate::arch::x86_64::platform::is_qemu_tcg() {
+        sched::print_line(format_args!(
+            "[paradox] storage: ATA probe skipped outside QEMU TCG"
+        ));
+        return;
+    }
+
     match AtaPio::discover() {
         Ok(Some(disk)) => {
             let info = disk.info();

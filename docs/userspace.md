@@ -125,7 +125,7 @@ word runs the registry program of that name in the foreground; the shell
 prints crash reports such as
 `Process 49 crashed: page fault at 0x0 (rip=0x8000001af2, error=0x5)`.
 
-`diskinfo` reports read-only block-device metadata through ABI v2
+`diskinfo` reports read-only block-device metadata through ABI v3
 `STORAGE_INFO`. See [storage.md](storage.md).
 
 ## Init
