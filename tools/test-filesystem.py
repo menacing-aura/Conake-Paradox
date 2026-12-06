@@ -236,7 +236,8 @@ def check_abi(iso, disk, *, full):
 def check_unavailable(iso, disk, *, reason=None, reject=False, bare_metal=False):
     def exercise(guest):
         lines = guest.kernel_log().splitlines()
-        if MOUNTED in lines or (reject and REJECTED not in lines):
+        rejected = any(line.startswith(REJECTED) for line in lines)
+        if MOUNTED in lines or (reject and not rejected):
             raise RuntimeError(f"unexpected mount outcome for {reason}")
         if bare_metal:
             storage = [line for line in lines if line.startswith("[paradox] storage")]

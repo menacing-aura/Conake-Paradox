@@ -31,7 +31,10 @@ Current kernel version is **v0.0.1**. PDX-002 through PDX-008 are approved
 and integrated in `dev/paradox-kernel-current` (`1e47ed1`). PDX-008H has
 manager approval for QEMU. The real-hardware checkpoint is pending.
 PDX-009 continues separately from the reviewed PDX-008M hardware-safety tip.
-The PDX-008M laptop checkpoint and MTRR preflight remain pending.
+The PDX-008M laptop checkpoint and MTRR preflight remain pending. A PDX-010
+filesystem/VFS candidate exists on `agent/codex/pdx-010-filesystem-vfs`,
+based on the PDX-009 storage tip; it is not integrated and remains behind
+the PDX-008M physical gate.
 
 The repository currently contains:
 
@@ -54,6 +57,8 @@ The repository currently contains:
   QEMU only).
 - Kernel block-device registry, QEMU ATA PIO, and userspace storage metadata
   on the PDX-009 branch.
+- A fixture-gated persistent filesystem/VFS and file descriptors on the
+  PDX-010 continuation branch (QEMU-tested; not integrated).
 - A custom linker script.
 - Rust bare-metal target configuration for `x86_64-unknown-none`.
 
@@ -282,6 +287,31 @@ torture tests, MEMINFO v3. Design: docs/memory.md (PDX-008M section).
 - **Source approval:** `fa0ea3308e4c9d7a9715550dbbb4943049e4ffb5` approves the original QEMU storage implementation.
 - **Integration gate:** The manager must clear the PDX-008M physical checkpoint before integrating the continuation.
 - **Goal:** provide kernel block I/O and a safe userspace metadata query.
+
+#### PDX-010 — Disposable filesystem + VFS
+- **Owner:** Copilot continuation of Codex's partial implementation
+- **Branch:** `agent/codex/pdx-010-filesystem-vfs`
+- **Base:** PDX-009 storage tip `bbcc6ba89893ec5c80e4585d9ead9f5d116117b8`
+- **Implementation commit:** `833c50dc64f52ef4c65771411f80014c5c094ebf`; local verification fixes are in the current branch tip
+- **Status:** Implemented and QEMU-tested in debug/release; not integrated. PDX-008M MTRR/E820 physical gate remains pending.
+
+Goal: add a small persistent filesystem on the explicit PDX010 disposable
+QEMU fixture, a VFS-facing kernel API, per-process file/directory handles,
+ABI v3-compatible open/read/write/close/stat/mkdir/readdir operations, and
+basic shell commands.
+
+Safety/acceptance:
+- Never format or mutate an arbitrary disk. Mount only the exact PDX010 model,
+  geometry, flush-capable writable device, fixture identity, and valid metadata.
+- ATA probing remains QEMU-TCG-only; a hidden hypervisor bit leaves storage
+  unavailable and the disk byte-identical.
+- Mount validation performs no writes. Filesystem mutations are confined to
+  reserved metadata sectors and the slot-derived data extent on the explicit
+  fixture.
+- Debug/release QEMU tests verify file operations, descriptor semantics,
+  persistence, full-table behavior, invalid-media rejection, and whole-image
+  mutation bounds. Physical integration remains gated on PDX-008M review and
+  MTRR/E820 preflight.
 
 ### Critic review backlog — Grok review notes
 
@@ -1144,7 +1174,10 @@ The project manager will review the actual branch before marking the next task R
 │       ├── storage/
 │       │   ├── mod.rs         # block interface and device registry
 │       │   └── selftest.rs    # disposable-disk fixture checks
-│       ├── syscall.rs         # INT 0x80 ABI v1 (PDX-007) + v2 calls (PDX-008)
+│       ├── vfs/
+│       │   ├── mod.rs         # PDX-010 mount, path, file and directory API
+│       │   └── disk.rs        # PDX-010 sector format and metadata validation
+│       ├── syscall.rs         # INT 0x80 ABI v1 (PDX-007) + v2/v3 additions
 │       ├── serial.rs
 │       ├── sync.rs            # interrupt-safe spin lock
 │       └── vga.rs
@@ -1154,7 +1187,8 @@ The project manager will review the actual branch before marking the next task R
 │   ├── processes.md           # PDX-007 process model, ring 3, CR3/RSP0
 │   ├── scheduler.md           # PDX-006 threads, scheduling, wait queues
 │   ├── storage.md             # PDX-009 design, errors, and test fixture
-│   ├── syscalls.md            # syscall ABI v2
+│   ├── filesystem.md          # PDX-010 on-disk format, VFS and disposable fixture
+│   ├── syscalls.md            # syscall ABI v3
 │   └── userspace.md           # PDX-008 init, libparadox, console, shell, limits
 ├── tools/
 │   ├── build-image.sh
@@ -1166,7 +1200,8 @@ The project manager will review the actual branch before marking the next task R
 │   ├── test-processes.py
 │   ├── test-scheduler.py
 │   ├── test-shell.py          # PDX-008 interactive QEMU session (QMP keyboard, COM2)
-│   └── test-storage.py        # PDX-009 disposable ATA disk and shell checks
+│   ├── test-storage.py        # PDX-009 disposable ATA disk and shell checks
+│   └── test-filesystem.py     # PDX-010 disposable filesystem persistence/safety checks
 ├── user/                      # userspace workspace: libparadox + registry programs (PDX-008)
 │   ├── Cargo.toml
 │   ├── link.ld

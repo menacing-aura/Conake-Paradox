@@ -5,9 +5,9 @@ PDX-008 adds calls 5..22 and `VERSION` reported `2`. PDX-008M appends
 physical-memory totals to `MemInfo` (discovered/managed RAM, free frames per
 zone, highest managed MiB, MAXPHYADDR; sizes only, no addresses) and
 `VERSION` now reports `3`; no call changes number or meaning. PDX-009 adds
-`STORAGE_INFO` (23) as an additive extension. The single source of
-truth for numbers, structures and limits is `abi/src/lib.rs` (`paradox-abi`),
-used by both the kernel and `libparadox`.
+`STORAGE_INFO` (23); PDX-010 adds file calls 24..27 as an additive extension.
+The single source of truth for numbers, structures and limits is
+`abi/src/lib.rs` (`paradox-abi`), used by both the kernel and `libparadox`.
 
 ## Calling convention
 
@@ -46,9 +46,14 @@ used by both the kernel and `libparadox`.
 | 21 | `MEMINFO` | `*MemInfo` | 0 |
 | 22 | `DUP` | handle | new handle to the same object |
 | 23 | `STORAGE_INFO` | index, `*StorageInfo` | 0, or `ENODEV` when the index is absent |
+| 24 | `OPEN` | path ptr, path length, flags | file/directory handle |
+| 25 | `STAT` | path ptr, path length, `*FileStat` | 0 |
+| 26 | `MKDIR` | path ptr, path length | 0 |
+| 27 | `READDIR` | directory handle, `*DirEntry` | 1 for an entry, 0 at end |
 
 Structures (`repr(C)`, no padding): `SpawnRequest`, `ExitInfo`, `ProcInfo`,
-`ThreadInfo`, `SysInfo`, `MemInfo`, `StorageInfo` in `abi/src/lib.rs`.
+`ThreadInfo`, `SysInfo`, `MemInfo`, `StorageInfo`, `FileStat`, and `DirEntry`
+in `abi/src/lib.rs`.
 `SpawnRequest` names the program (registry name, 1..32 bytes), NUL-separated arguments
 (<= 512 bytes), the parent handles to install as child 0/1/2 (`-1` =
 inherit the same number), and requested privileges (masked by the
@@ -61,12 +66,25 @@ enumeration ends at `ENODEV`. The kernel validates the entire writable
 output range before copying the record. All processes can use this call
 to access public device metadata.
 
+PDX-010 file and directory handles share the process handle table with
+console and pipe handles. `OPEN` flags are `READ=1`, `WRITE=2`, `CREATE=4`,
+`EXCLUSIVE=8`, and `TRUNCATE=16`; at least one access flag is required.
+`CREATE` and `TRUNCATE` require `WRITE`, and `EXCLUSIVE` requires `CREATE`.
+`READ` transfers up to 1,024 bytes from a file, and `WRITE` up to 4,096
+bytes; both advance the open description's shared cursor. `CLOSE` releases
+a reference and `DUP` shares the same cursor. `READDIR` advances a directory
+description by one entry. File size and format limits, fixture requirements,
+and persistence behavior are documented in [filesystem.md](filesystem.md).
+
 ## Errors
 
-`EPERM 1`, `ENOENT 2` (no such program), `ESRCH 3`, `EINTR 4`, `E2BIG 7`,
-`EBADF 9`, `ECHILD 10`, `EAGAIN 11` (resource limit / nonblocking),
-`ENOMEM 12`, `EFAULT 14`, `ENODEV 19`, `EINVAL 22`, `EMFILE 24`, `EPIPE 32`,
-`ENAMETOOLONG 36`, `ENOSYS 38` (unknown number), `EPOWER 200` (init only).
+`EPERM 1`, `ENOENT 2` (no such program or path), `ESRCH 3`, `EINTR 4`,
+`EIO 5`, `E2BIG 7`, `EBADF 9`, `ECHILD 10`,
+`EAGAIN 11` (resource limit / nonblocking), `ENOMEM 12`, `EFAULT 14`,
+`EEXIST 17`, `ENODEV 19`, `ENOTDIR 20`, `EISDIR 21`, `EINVAL 22`,
+`EMFILE 24`, `EFBIG 27`, `ENOSPC 28`, `EPIPE 32`, `ENAMETOOLONG 36`,
+`ENOSYS 38`
+(unknown number), `EPOWER 200` (init only).
 v1 used `-14`, `-22`, `-38` for the same meanings.
 
 ## Pointer rules

@@ -109,7 +109,7 @@ pub(super) fn fixture_identity(sector: &[u8; SECTOR]) -> bool {
 pub(super) fn valid_super(sector: &[u8; SECTOR]) -> bool {
     let mut expected = [0; SECTOR];
     expected[..8].copy_from_slice(b"PARADOX1");
-    for (field, value) in expected[8..24].chunks_exact_mut(4).zip([
+    for (field, value) in expected[8..24].as_chunks_mut::<4>().0.iter_mut().zip([
         1,
         fs::MAX_NODES as u32,
         DATA_START as u32,
