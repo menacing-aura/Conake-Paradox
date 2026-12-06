@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use libparadox::abi::{
-    errno, exit_kind, handle, name_str, power, proc_state, storage_flags, thread_state, tty,
+    errno, exit_kind, fs, handle, name_str, power, proc_state, storage_flags, thread_state, tty,
     ProcInfo, ThreadInfo,
 };
 use libparadox::process::{self, Command};
@@ -249,6 +249,7 @@ impl Shell {
             }
             "mem" => mem(),
             "diskinfo" => diskinfo(),
+            "ls" | "cat" | "touch" | "mkdir" | "stat" | "writefile" => filesystem_command(args),
             "ps" => ps(),
             "threads" => threads(),
             "sleep" => sleep(args),
@@ -512,6 +513,7 @@ fn help() -> u64 {
     println!("Builtins:");
     println!("  help echo clear version uname [-a] about pid tid uptime");
     println!("  mem diskinfo ps threads sleep N[ms|s] history programs kill PID");
+    println!("  ls [PATH]  cat PATH  touch PATH  mkdir PATH  stat PATH  writefile PATH TEXT");
     println!("  run PROGRAM [ARGS]  exit [N]  shutdown  reboot  crash-test");
     if cfg!(debug_assertions) {
         println!("  panic-test (debug builds)");
@@ -596,6 +598,83 @@ fn diskinfo() -> u64 {
         );
         index += 1;
     }
+}
+
+fn filesystem_command(args: &[&str]) -> u64 {
+    let command = args[0];
+    let (path, text) = match args {
+        ["ls"] => ("/", ""),
+        ["ls" | "cat" | "touch" | "mkdir" | "stat", path] => (*path, ""),
+        ["writefile", path, text] => (*path, *text),
+        _ => {
+            let usage = match command {
+                "ls" => "[PATH]",
+                "writefile" => "PATH TEXT",
+                _ => "PATH",
+            };
+            eprintln!("usage: {command} {usage}");
+            return 2;
+        }
+    };
+    let absolute;
+    let path = if path.starts_with('/') || path.is_empty() {
+        path
+    } else {
+        absolute = alloc::format!("/{path}");
+        &absolute
+    };
+    let result = match command {
+        "ls" => with_file(path, fs::READ, |fd| {
+            while let Some(entry) = sys::readdir(fd)? {
+                let suffix = if entry.stat.kind == fs::DIRECTORY {
+                    "/"
+                } else {
+                    ""
+                };
+                println!("{}{suffix}", name_str(&entry.name));
+            }
+            Ok(())
+        }),
+        "cat" => with_file(path, fs::READ, |fd| {
+            let mut buffer = [0; 512];
+            loop {
+                let count = sys::read(fd, &mut buffer)?;
+                if count == 0 {
+                    return Ok(());
+                }
+                io::write_all(handle::STDOUT, &buffer[..count])?;
+            }
+        }),
+        "touch" => with_file(path, fs::WRITE | fs::CREATE, |_| Ok(())),
+        "mkdir" => sys::mkdir(path),
+        "stat" => sys::stat(path).map(|stat| {
+            let kind = if stat.kind == fs::DIRECTORY {
+                "directory"
+            } else {
+                "file"
+            };
+            println!("{kind} {} bytes", stat.size);
+        }),
+        "writefile" => with_file(path, fs::WRITE | fs::CREATE | fs::TRUNCATE, |fd| {
+            io::write_all(fd, text.as_bytes())
+        }),
+        _ => unreachable!("filesystem command"),
+    };
+    if result == Err(errno::ENOENT) {
+        eprintln!("{command}: no such file or directory");
+        return 1;
+    }
+    report(result, command)
+}
+
+fn with_file(
+    path: &str,
+    flags: u64,
+    action: impl FnOnce(u64) -> sys::Result<()>,
+) -> sys::Result<()> {
+    let fd = sys::open(path, flags)?;
+    let result = action(fd);
+    result.and(sys::close(fd))
 }
 
 fn ps() -> u64 {

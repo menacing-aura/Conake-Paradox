@@ -5,7 +5,7 @@
 //! `RDX` = second return value where documented. Negative returns are
 //! `-errno`. Numbers 0..=4 are the original v1 calls and keep their meaning.
 //! PDX-008 adds calls 5..=22. PDX-008M extends MemInfo and reports ABI version 3.
-//! PDX-009 adds call 23 (STORAGE_INFO). See docs/syscalls.md.
+//! PDX-009 adds STORAGE_INFO (23); PDX-010 adds file calls 24..=27. See docs/syscalls.md.
 
 #![no_std]
 
@@ -39,8 +39,12 @@ pub mod nr {
     pub const DUP: u64 = 22;
     /// Public block-device metadata: `(index, *StorageInfo)` -> 0.
     pub const STORAGE_INFO: u64 = 23;
+    pub const OPEN: u64 = 24;
+    pub const STAT: u64 = 25;
+    pub const MKDIR: u64 = 26;
+    pub const READDIR: u64 = 27;
     /// One past the highest defined number.
-    pub const COUNT: u64 = 24;
+    pub const COUNT: u64 = 28;
 }
 
 pub mod errno {
@@ -48,15 +52,21 @@ pub mod errno {
     pub const ENOENT: i64 = 2;
     pub const ESRCH: i64 = 3;
     pub const EINTR: i64 = 4;
+    pub const EIO: i64 = 5;
     pub const E2BIG: i64 = 7;
     pub const EBADF: i64 = 9;
     pub const ECHILD: i64 = 10;
     pub const EAGAIN: i64 = 11;
     pub const ENOMEM: i64 = 12;
     pub const EFAULT: i64 = 14;
+    pub const EEXIST: i64 = 17;
     pub const ENODEV: i64 = 19;
+    pub const ENOTDIR: i64 = 20;
+    pub const EISDIR: i64 = 21;
     pub const EINVAL: i64 = 22;
     pub const EMFILE: i64 = 24;
+    pub const EFBIG: i64 = 27;
+    pub const ENOSPC: i64 = 28;
     pub const EPIPE: i64 = 32;
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
@@ -69,15 +79,21 @@ pub mod errno {
             ENOENT => "no such program",
             ESRCH => "no such process",
             EINTR => "interrupted",
+            EIO => "I/O error",
             E2BIG => "argument list too long",
             EBADF => "bad handle",
             ECHILD => "no child processes",
             EAGAIN => "resource limit reached",
             ENOMEM => "out of memory",
             EFAULT => "bad address",
+            EEXIST => "already exists",
             ENODEV => "no such device",
+            ENOTDIR => "not a directory",
+            EISDIR => "is a directory",
             EINVAL => "invalid argument",
             EMFILE => "too many handles",
+            EFBIG => "file too large",
+            ENOSPC => "filesystem full",
             EPIPE => "broken pipe",
             ENAMETOOLONG => "name too long",
             ENOSYS => "unknown syscall",
@@ -289,6 +305,40 @@ impl Default for StorageInfo {
 }
 
 const _: () = assert!(core::mem::size_of::<StorageInfo>() == 64);
+
+/// Open flags, node kinds and limits of the first Paradox filesystem.
+pub mod fs {
+    pub const READ: u64 = 1;
+    pub const WRITE: u64 = 2;
+    pub const CREATE: u64 = 4;
+    pub const EXCLUSIVE: u64 = 8;
+    pub const TRUNCATE: u64 = 16;
+
+    pub const FILE: u64 = 1;
+    pub const DIRECTORY: u64 = 2;
+
+    pub const MAX_NAME: usize = 32;
+    pub const MAX_PATH: usize = 128;
+    pub const MAX_FILE_SIZE: usize = 8192;
+    pub const MAX_NODES: usize = 32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct FileStat {
+    pub kind: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub stat: FileStat,
+    pub name: [u8; fs::MAX_NAME],
+}
+
+const _: () = assert!(core::mem::size_of::<FileStat>() == 16);
+const _: () = assert!(core::mem::size_of::<DirEntry>() == 48);
 
 /// Trim a fixed NUL-padded name field.
 pub fn name_str(bytes: &[u8]) -> &str {

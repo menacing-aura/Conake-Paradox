@@ -8,6 +8,8 @@
 //!   utest attack        malicious actions, each in its own child
 //!   utest spawnloop N   launch `hello` N times; frames must return to baseline
 //!   utest diskinfo      check metadata output, invalid indices and user buffers
+//!   utest fs            exercise file handles and limits on an empty fixture
+//!   utest fs-full       fill the directory table on a separate empty fixture
 //!   utest do KIND       perform one malicious action (used by `attack`)
 
 #![no_std]
@@ -16,9 +18,9 @@
 use core::arch::asm;
 use core::ptr;
 
-use libparadox::abi::{errno, exit_kind, nr, power, StorageInfo};
+use libparadox::abi::{errno, exit_kind, fs, limits, nr, power, StorageInfo};
 use libparadox::process::{self, Command};
-use libparadox::{eprintln, println, sys};
+use libparadox::{eprintln, io, println, sys};
 
 libparadox::entry!(main);
 
@@ -45,9 +47,11 @@ fn main() -> i32 {
         Some("attack") => attack(),
         Some("spawnloop") => spawnloop(parse(args.next(), 10)),
         Some("diskinfo") => diskinfo(),
+        Some("fs") => filesystem_test("fs", check_filesystem()),
+        Some("fs-full") => filesystem_test("fs-full", check_full_filesystem()),
         Some("do") => action(args.next().unwrap_or("")),
         _ => {
-            eprintln!("usage: utest exit N|crash|panic|spin|isolation|attack|spawnloop N|diskinfo");
+            eprintln!("usage: utest exit N|crash|panic|spin|isolation|attack|spawnloop N|diskinfo|fs|fs-full");
             2
         }
     }
@@ -342,6 +346,224 @@ fn storage_bad_outputs() -> bool {
     // SAFETY: the canary remains in the caller's mapped heap page. It
     // must be intact even though the first bytes of the output would fit.
     rejected && (unsafe { edge.read_volatile() }) == CANARY
+}
+
+fn filesystem_test(name: &str, result: Result<(), &'static str>) -> i32 {
+    match result {
+        Ok(()) => {
+            println!("utest {name}: PASS");
+            0
+        }
+        Err(problem) => {
+            eprintln!("utest {name}: FAIL ({problem})");
+            1
+        }
+    }
+}
+
+fn require(condition: bool, problem: &'static str) -> Result<(), &'static str> {
+    if condition {
+        Ok(())
+    } else {
+        Err(problem)
+    }
+}
+
+fn fixture_byte(position: usize) -> u8 {
+    // The host runner separately expects one constant byte per 512-byte sector.
+    b'A' + (position / 512) as u8
+}
+
+fn check_filesystem() -> Result<(), &'static str> {
+    const PATH: &str = "/abi";
+    const CREATE_FILE: u64 = fs::WRITE | fs::CREATE | fs::EXCLUSIVE;
+    require(
+        matches!(sys::stat("/"), Ok(stat) if stat.kind == fs::DIRECTORY && stat.size == 0),
+        "root metadata",
+    )?;
+    require(
+        matches!(sys::stat(PATH), Err(errno::ENOENT)),
+        "missing path",
+    )?;
+
+    let mut name = [b'n'; fs::MAX_NAME + 2];
+    name[0] = b'/';
+    require(
+        matches!(
+            sys::stat(core::str::from_utf8(&name[..fs::MAX_NAME + 1]).unwrap()),
+            Err(errno::ENOENT)
+        ),
+        "exact name limit",
+    )?;
+    require(
+        matches!(
+            sys::stat(core::str::from_utf8(&name).unwrap()),
+            Err(errno::ENAMETOOLONG)
+        ),
+        "reject oversized name",
+    )?;
+    let mut path = [b'n'; fs::MAX_PATH + 1];
+    for start in (0..path.len()).step_by(16) {
+        path[start] = b'/';
+    }
+    require(
+        matches!(
+            sys::stat(core::str::from_utf8(&path[..fs::MAX_PATH]).unwrap()),
+            Err(errno::ENOENT)
+        ),
+        "exact path limit",
+    )?;
+    require(
+        matches!(
+            sys::stat(core::str::from_utf8(&path).unwrap()),
+            Err(errno::ENAMETOOLONG)
+        ),
+        "reject oversized path",
+    )?;
+
+    let file = sys::open(PATH, CREATE_FILE).map_err(|_| "create file")?;
+    require(
+        sys::open(PATH, CREATE_FILE) == Err(errno::EEXIST),
+        "exclusive duplicate",
+    )?;
+    io::write_all(file, b"old").map_err(|_| "initial write")?;
+    sys::close(file).map_err(|_| "close original")?;
+    require(
+        sys::read(file, &mut [0]) == Err(errno::EBADF),
+        "read closed descriptor",
+    )?;
+    require(
+        sys::close(u64::MAX) == Err(errno::EBADF),
+        "close invalid descriptor",
+    )?;
+
+    let file =
+        sys::open(PATH, fs::READ | fs::WRITE | fs::TRUNCATE).map_err(|_| "reopen and truncate")?;
+    require(
+        matches!(sys::stat(PATH), Ok(stat) if stat.kind == fs::FILE && stat.size == 0),
+        "truncate metadata",
+    )?;
+    let mut buffer = [0u8; 700];
+    for offset in (0..fs::MAX_FILE_SIZE).step_by(buffer.len()) {
+        let count = buffer.len().min(fs::MAX_FILE_SIZE - offset);
+        for (index, byte) in buffer[..count].iter_mut().enumerate() {
+            *byte = fixture_byte(offset + index);
+        }
+        io::write_all(file, &buffer[..count]).map_err(|_| "cross-sector write")?;
+    }
+    require(
+        sys::write(file, b"!") == Err(errno::EFBIG),
+        "reject growth past file limit",
+    )?;
+    require(sys::read(file, &mut buffer) == Ok(0), "EOF at file limit")?;
+    sys::close(file).map_err(|_| "close full file")?;
+    require(
+        matches!(sys::stat(PATH), Ok(stat) if stat.kind == fs::FILE && stat.size == fs::MAX_FILE_SIZE as u64),
+        "full file metadata",
+    )?;
+
+    check_file_descriptors(PATH, &mut buffer)?;
+
+    let dir = sys::open("/", fs::READ).map_err(|_| "open root directory")?;
+    let item = sys::readdir(dir).map_err(|_| "list root")?;
+    require(
+        matches!(item, Some(entry) if entry.stat.kind == fs::FILE
+        && entry.stat.size == fs::MAX_FILE_SIZE as u64 && &entry.name[..4] == b"abi\0"),
+        "root entry metadata",
+    )?;
+    require(matches!(sys::readdir(dir), Ok(None)), "directory EOF")?;
+    sys::close(dir).map_err(|_| "close root directory")
+}
+
+fn check_file_descriptors(path: &str, buffer: &mut [u8]) -> Result<(), &'static str> {
+    let file = sys::open(path, fs::READ).map_err(|_| "reopen full file")?;
+    let duplicate = sys::dup(file).map_err(|_| "duplicate file descriptor")?;
+    // Read the same open description through both handles, closing the
+    // original halfway through. The duplicate retains the shared cursor.
+    let mut offset = 0;
+    let mut current = file;
+    while offset < fs::MAX_FILE_SIZE {
+        if current == file && offset >= fs::MAX_FILE_SIZE / 2 {
+            sys::close(file).map_err(|_| "close duplicated original")?;
+            current = duplicate;
+        }
+        let count = sys::read(current, buffer).map_err(|_| "read reopened file")?;
+        require(
+            count != 0
+                && count <= fs::MAX_FILE_SIZE - offset
+                && buffer[..count]
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .all(|(index, byte)| byte == fixture_byte(offset + index)),
+            "persisted bytes or duplicate cursor",
+        )?;
+        offset += count;
+    }
+    require(
+        sys::read(duplicate, buffer) == Ok(0),
+        "EOF after duplicate read",
+    )?;
+    sys::close(duplicate).map_err(|_| "close duplicate")?;
+
+    let mut files = [0; limits::MAX_HANDLES - 3];
+    for fd in &mut files {
+        *fd = sys::open(path, fs::READ).map_err(|_| "fill descriptor table")?;
+    }
+    require(
+        sys::open(path, fs::WRITE | fs::TRUNCATE) == Err(errno::EMFILE),
+        "descriptor exhaustion",
+    )?;
+    require(
+        matches!(sys::stat(path), Ok(stat) if stat.size == fs::MAX_FILE_SIZE as u64),
+        "exhausted open changed file",
+    )?;
+    require(
+        sys::read(files[0], &mut buffer[..1]) == Ok(1) && buffer[0] == b'A',
+        "ordinary open did not get a fresh cursor",
+    )?;
+    for fd in files {
+        sys::close(fd).map_err(|_| "close exhausted descriptors")?;
+    }
+    Ok(())
+}
+
+fn check_full_filesystem() -> Result<(), &'static str> {
+    let mut path = *b"/fill00";
+    let count = fs::MAX_NODES - 1; // The root owns one slot.
+    for index in 0..count {
+        path[5] = b'0' + (index / 10) as u8;
+        path[6] = b'0' + (index % 10) as u8;
+        let fd = sys::open(
+            core::str::from_utf8(&path).unwrap(),
+            fs::WRITE | fs::CREATE | fs::EXCLUSIVE,
+        )
+        .map_err(|_| "fill a free node")?;
+        sys::close(fd).map_err(|_| "close created file")?;
+    }
+    require(
+        sys::open("/overflow", fs::WRITE | fs::CREATE) == Err(errno::ENOSPC),
+        "full disk file create",
+    )?;
+    require(
+        sys::mkdir("/overflow") == Err(errno::ENOSPC),
+        "full disk directory create",
+    )?;
+    require(
+        matches!(sys::stat("/overflow"), Err(errno::ENOENT)),
+        "failed create left an entry",
+    )?;
+    let dir = sys::open("/", fs::READ).map_err(|_| "open full root")?;
+    let mut entries = 0;
+    while let Some(entry) = sys::readdir(dir).map_err(|_| "list full root")? {
+        require(
+            entries < count && entry.stat.kind == fs::FILE && entry.stat.size == 0,
+            "full directory entry metadata",
+        )?;
+        entries += 1;
+    }
+    sys::close(dir).map_err(|_| "close full root")?;
+    require(entries == count, "full directory entry count")
 }
 
 fn bad_pointers() -> i32 {

@@ -78,6 +78,33 @@ pub fn write(handle: u64, bytes: &[u8]) -> Result<usize> {
     call(nr::WRITE, handle, bytes.as_ptr() as u64, bytes.len() as u64).map(|n| n as usize)
 }
 
+/// Open an absolute path and return a handle in the current process.
+pub fn open(path: &str, flags: u64) -> Result<u64> {
+    call(nr::OPEN, path.as_ptr() as u64, path.len() as u64, flags)
+}
+
+pub fn stat(path: &str) -> Result<paradox_abi::FileStat> {
+    let mut value = paradox_abi::FileStat::default();
+    call(
+        nr::STAT,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        &raw mut value as u64,
+    )?;
+    Ok(value)
+}
+
+pub fn mkdir(path: &str) -> Result<()> {
+    call(nr::MKDIR, path.as_ptr() as u64, path.len() as u64, 0)?;
+    Ok(())
+}
+
+pub fn readdir(handle: u64) -> Result<Option<paradox_abi::DirEntry>> {
+    let mut value = paradox_abi::DirEntry::default();
+    let count = call(nr::READDIR, handle, &raw mut value as u64, 0)?;
+    Ok((count != 0).then_some(value))
+}
+
 pub fn close(handle: u64) -> Result<()> {
     call(nr::CLOSE, handle, 0, 0).map(|_| ())
 }
