@@ -16,6 +16,7 @@ mod serial;
 mod storage;
 mod sync;
 mod syscall;
+mod vfs;
 mod vga;
 
 use core::fmt::Write;
@@ -129,6 +130,7 @@ fn scheduler_and_process_tests(arg: usize) {
         diag::checkpoint(6, format_args!(""));
         process::demo::run();
         storage::init();
+        vfs::init();
         diag::checkpoint(7, format_args!(""));
         start_userspace();
     }
@@ -136,7 +138,7 @@ fn scheduler_and_process_tests(arg: usize) {
 
 /// PDX-008: after the boot self-tests, hand the screen to the console and
 /// start PID 1. Boot flow: memory -> heap -> interrupts -> scheduler ->
-/// process subsystem -> storage -> init -> shell.
+/// process subsystem -> storage and VFS -> init -> shell.
 fn start_userspace() {
     console::init();
     diag::console_took_screen();

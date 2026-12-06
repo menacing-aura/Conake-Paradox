@@ -297,6 +297,10 @@ impl Process {
         self.handles.lock().get(handle)
     }
 
+    pub(crate) fn has_free_handle(&self) -> bool {
+        self.handles.lock().has_capacity()
+    }
+
     pub(crate) fn insert_handle(&self, value: Handle) -> Result<u64, i64> {
         let result = self.handles.lock().insert(value);
         result.map_err(|(error, value)| {

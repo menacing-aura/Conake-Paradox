@@ -4,7 +4,7 @@ Conake Paradox OS is a private, experimental operating system built from scratch
 
 It is **not a Linux distribution**. The project starts with an independent x86_64 kernel and will grow into its own userspace, graphics stack, package format, app platform, and Paradox Shell.
 
-## Current milestone — PDX-009 storage continuation
+## Current milestone — PDX-010 filesystem/VFS continuation
 
 - [x] Freestanding Rust kernel source
 - [x] VGA text output primitive
@@ -26,6 +26,7 @@ It is **not a Linux distribution**. The project starts with an independent x86_6
 - [x] Higher-half kernel at 0xffffffff80000000, kernel lower half empty (PDX-008HH, QEMU-verified)
 - [x] CPUID MAXPHYADDR/capabilities, per-segment bitmap frame allocator managing RAM above 4 GiB, DMA/DMA32/Normal zones, owned contiguous allocation (alignment/min/max/no-cross), 2 MiB/4 KiB direct map with read-only kernel aliases, PAT memory types (WB/UC/WC) with an active memory-type registry, owned MMIO mappings with volatile accessors, post-invalidation page-table reclamation, memory lock order, firmware-map torture tests — tested in QEMU up to 16 GiB (PDX-008M, see docs/memory.md); not yet run on hardware
 - [x] Kernel block devices, ATA PIO on QEMU PC, and the shell's `diskinfo` (see [storage](docs/storage.md))
+- [x] Fixture-only persistent filesystem, VFS-backed per-process file descriptors, file syscalls, and `ls`/`cat`/`touch`/`mkdir`/`stat`/`writefile` shell commands (QEMU-tested; see [filesystem](docs/filesystem.md))
 - [ ] Graphical compositor
 - [ ] Paradox Hub app store
 
@@ -66,7 +67,7 @@ the shell there (type `help`). For a headless shell, add a second serial port
 and attach a terminal to it, e.g. `-serial file:com1.log -serial stdio`
 (keyboard input still comes from the VGA window or QMP; COM2 is output only).
 
-## Verify PDX-002 through PDX-009
+## Verify PDX-002 through PDX-010
 
 PDX-008M memory checks (CPUID, PAT, zones, >4 GiB RAM, contiguous, MMIO,
 page-table reclamation, audit, torture): `tools/test-memory-modern.py`
@@ -79,6 +80,8 @@ simulation, not a substitute for real hardware validation.
 The physical PDX-008M checkpoint uses the storage-free candidate at
 `780eb44ed2e81887f753bed92ca79fccf85fe06f` after MTRR preflight. See
 `docs/hardware-checkpoint.md` for the runbook. Physical validation is pending.
+PDX-010 mounts and mutates only the explicit disposable PDX010 QEMU fixture;
+the ATA probe remains restricted to QEMU TCG.
 
 Run the boot, interrupts, memory, heap, scheduler, userspace, address-space,
 and storage checks against both profiles.
@@ -130,6 +133,8 @@ for profile in debug release; do
     tools/test-address-space.py --identity-fault
     tools/build-image.sh "$profile" --storage-test
     tools/test-storage.py
+    tools/build-image.sh "$profile"
+    tools/test-filesystem.py
 done
 ```
 
@@ -140,6 +145,11 @@ fixture signature must stay byte-for-byte unchanged. The runner exercises
 the shell's read-only `diskinfo` query with and without a disk. It also
 hides the hypervisor bit on a matching fixture to check that the
 hardware-default path skips ATA probing and leaves every sector intact.
+
+The PDX-010 filesystem runner creates temporary fixture images, verifies
+whole-image mutations and persistence across boots, and checks malformed or
+unrecognized media without modifying it. `--create-fixture PATH` creates a
+new fixture only when `PATH` does not already exist.
 
 The PDX-008H address-space test checks that the kernel runs on its own root
 (kernel image linked in the higher half at `0xffffffff80100000` with the

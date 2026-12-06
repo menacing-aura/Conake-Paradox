@@ -13,13 +13,13 @@ use core::fmt::Write;
 use core::mem::size_of;
 
 use paradox_abi::{
-    errno, fill_name, limits, nr, privilege, storage_flags, thread_state, ExitInfo, MemInfo,
+    errno, fill_name, fs, limits, nr, privilege, storage_flags, thread_state, ExitInfo, MemInfo,
     ProcInfo, SpawnRequest, StorageInfo, SysInfo, ThreadInfo, ABI_VERSION,
 };
 
 use crate::arch::x86_64::InterruptFrame;
 use crate::process::{self, handle::Handle, handle::HandleTable, Outcome, Process, Waited};
-use crate::{console, sched, serial};
+use crate::{console, sched, serial, vfs};
 
 pub(crate) const MAX_WRITE: usize = 128;
 const CHUNK: usize = 512;
@@ -79,6 +79,10 @@ pub(crate) fn dispatch(frame: &mut InterruptFrame) {
         nr::SYSINFO => sysinfo(&process, a),
         nr::MEMINFO => meminfo(&process, a),
         nr::STORAGE_INFO => storage_info(&process, a, b),
+        nr::OPEN => open(&process, a, b, c),
+        nr::STAT => stat(&process, a, b, c),
+        nr::MKDIR => with_path(&process, a, b, |path| vfs::mkdir(path).map(|()| 0)),
+        nr::READDIR => readdir(&process, a, b),
         nr::BRK => process.brk(a),
         nr::PIPE => pipe(&process, a),
         nr::POWER => power(&process, a),
@@ -152,6 +156,7 @@ fn read(process: &Process, handle: u64, address: u64, len: u64) -> Result<u64, i
     let count = match target {
         Handle::ConsoleIn => console::read(&mut buffer[..len]).map_err(|_| errno::EINTR)?,
         Handle::Pipe(end) if !end.is_writer() => end.read(&mut buffer[..len])?,
+        Handle::File(file) => file.read(&mut buffer[..len])?,
         _ => return Err(errno::EBADF),
     };
     if count > 0 {
@@ -169,6 +174,9 @@ fn write(process: &Process, handle: u64, address: u64, len: u64) -> Result<u64, 
         return Ok(0);
     }
     validate(process, address, len, false)?;
+    if let Handle::File(file) = target {
+        return write_file(process, &file, address, len);
+    }
     let mut written = 0;
     let mut buffer = [0u8; CHUNK];
     while written < len {
@@ -198,6 +206,67 @@ fn write(process: &Process, handle: u64, address: u64, len: u64) -> Result<u64, 
         }
     }
     Ok(written as u64)
+}
+
+fn write_file(
+    process: &Process,
+    file: &vfs::OpenFile,
+    address: u64,
+    len: usize,
+) -> Result<u64, i64> {
+    // Take a complete bounded snapshot. A later invalid input page or a
+    // capacity failure cannot leave a partially executed syscall on disk.
+    let mut buffer = [0; limits::MAX_IO];
+    process
+        .copy_from_user(address, &mut buffer[..len])
+        .map_err(|_| errno::EFAULT)?;
+    file.write(&buffer[..len]).map(|count| count as u64)
+}
+
+fn with_path(
+    process: &Process,
+    address: u64,
+    len: u64,
+    operation: impl FnOnce(&str) -> Result<u64, i64>,
+) -> Result<u64, i64> {
+    if len > fs::MAX_PATH as u64 {
+        return Err(errno::ENAMETOOLONG);
+    }
+    if len == 0 {
+        return Err(errno::EINVAL);
+    }
+    let mut path = [0; fs::MAX_PATH];
+    let bytes = &mut path[..len as usize];
+    process
+        .copy_from_user(address, bytes)
+        .map_err(|_| errno::EFAULT)?;
+    operation(core::str::from_utf8(bytes).map_err(|_| errno::EINVAL)?)
+}
+
+fn open(process: &Process, address: u64, len: u64, flags: u64) -> Result<u64, i64> {
+    with_path(process, address, len, |path| {
+        // This syscall does not yield and enters with interrupts disabled on
+        // the bootstrap CPU. Check capacity before create/truncate can write.
+        if !process.has_free_handle() {
+            return Err(errno::EMFILE);
+        }
+        let file = vfs::open(path, flags)?;
+        process.insert_handle(Handle::File(Arc::new(file)))
+    })
+}
+
+fn stat(process: &Process, address: u64, len: u64, output: u64) -> Result<u64, i64> {
+    with_path(process, address, len, |path| {
+        write_slice(process, output, &[vfs::stat(path)?])?;
+        Ok(0)
+    })
+}
+
+fn readdir(process: &Process, handle: u64, output: u64) -> Result<u64, i64> {
+    let Some(Handle::File(file)) = process.handle(handle) else {
+        return Err(errno::EBADF);
+    };
+    file.readdir(|entry| write_slice(process, output, &[entry]))
 }
 
 fn dup(process: &Process, handle: u64) -> Result<u64, i64> {

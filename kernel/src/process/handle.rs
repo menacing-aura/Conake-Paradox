@@ -1,9 +1,8 @@
 //! Per-process handle tables (PDX-008). Userspace names kernel objects by
 //! small integers; it never sees kernel pointers. Handles today: the console
-//! (input, output, error) and pipe ends. Future kinds: process, file, socket,
-//! shared memory (see docs/processes.md).
+//! (input, output, error), pipe ends, and open file and directory descriptions.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 use paradox_abi::{errno, limits};
 
@@ -15,6 +14,7 @@ pub(crate) enum Handle {
     ConsoleOut,
     ConsoleErr,
     Pipe(PipeEnd),
+    File(Arc<crate::vfs::OpenFile>),
 }
 
 pub(crate) struct HandleTable {
@@ -43,6 +43,10 @@ impl HandleTable {
 
     pub(crate) fn set(&mut self, handle: usize, value: Option<Handle>) -> Option<Handle> {
         core::mem::replace(&mut self.slots[handle], value)
+    }
+
+    pub(crate) fn has_capacity(&self) -> bool {
+        self.slots.iter().any(Option::is_none)
     }
 
     /// Store in the lowest free slot.
