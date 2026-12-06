@@ -287,10 +287,14 @@ into runs; any gap or non-RAM region (reserved, MMIO hole, ACPI NVS, bad,
 unknown, legacy low memory) ends a run. A page is 2 MiB only when the whole
 aligned block lies inside one run and does not touch the kernel image;
 otherwise 4 KiB (edges, holes, firmware boundaries, kernel frames). The
-direct map has one memory type (WB), so no 2 MiB page spans a cache-type
-boundary; non-WB memory lives only in the MMIO arena / VGA window. 1 GiB
-pages are not used even when CPUID reports them (`map_large_into` refuses
-them). Example counts: 5 GiB `2558 x 2 MiB, 737 x 4 KiB`.
+direct map uses the WB PAT selector, while non-WB PAT mappings live only in
+the MMIO arena / VGA window. This does not establish the effective memory type:
+the kernel does not inspect firmware MTRRs, and QEMU does not prove the
+physical MTRR layout. Hardware preflight must check effective MTRR ranges
+against each planned 2 MiB span. Full in-kernel MTRR-aware 4 KiB fallback is
+deferred hardening unless preflight finds a real conflict. 1 GiB pages are
+not used even when CPUID reports them (`map_large_into` refuses them).
+Example counts: 5 GiB `2558 x 2 MiB, 737 x 4 KiB`.
 
 ### A5. Active memory-type enforcement (`memory/memtype.rs`)
 
@@ -311,10 +315,12 @@ encodings keep their meaning. Public types are only `WriteBack`,
 `Uncached`, `WriteCombining` (WT is not exposed). Encoding: UC = PCD|PWT;
 WC = PAT|PWT where the PAT bit is **bit 7 in a 4 KiB PTE** (`PAT_4K`) and
 **bit 12 in a 2 MiB entry** (`PAT_LARGE`, bit 7 is PS there). Programming
-follows the SDM sequence: interrupts off, CR0.CD=1, WBINVD, WRMSR, WBINVD,
-full TLB flush (CR4.PGE toggle or CR3 reload), CR0.CD=0. Without PAT
-(CPUID), nothing is written and WC requests fall back to UC
-(`paging::effective_type`), never to a cached type. MTRRs are untouched.
+follows the SDM sequence: interrupts off, set CR0.CD and clear CR0.NW,
+WBINVD, WRMSR, WBINVD, full TLB flush (CR4.PGE toggle or CR3 reload), then
+clear CR0.CD and CR0.NW together. CR0.WP and unrelated CR0 bits are preserved.
+Without PAT (CPUID), nothing is written and WC requests fall back to UC
+(`paging::effective_type`), never to a cached type. MTRRs are untouched and
+not inspected; see the hardware preflight caveat in A4.
 
 ### A7. Firmware map normalization
 

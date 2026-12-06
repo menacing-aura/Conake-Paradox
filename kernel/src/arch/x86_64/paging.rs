@@ -60,6 +60,7 @@ static PAT_ENABLED: AtomicBool = AtomicBool::new(false);
 const EFER_MSR: u32 = 0xc000_0080;
 const EFER_NXE: u64 = 1 << 11;
 const CR0_WP: u64 = 1 << 16;
+const CR0_NW: u64 = 1 << 29;
 const CR0_CD: u64 = 1 << 30;
 const CR4_PGE: u64 = 1 << 7;
 
@@ -111,23 +112,39 @@ pub unsafe fn init(caps: super::cpu::CpuCaps) -> PagingFeatures {
         asm!("mov cr0, {}", in(reg) cr0 | CR0_WP, options(nostack, preserves_flags));
     }
     // PDX-008M: program PAT with the SDM sequence for changing memory
-    // types: interrupts off, CR0.CD=1 (no new cache fills), WBINVD, write
+    // types: interrupts off, CR0.CD=1 and CR0.NW=0 (no new cache fills and
+    // no invalid CD=0/NW=1 state), WBINVD, write
     // IA32_PAT, WBINVD, flush the TLB (CR3 reload; global pages too by
-    // toggling CR4.PGE), CR0.CD=0. Only entries 4-7 change and nothing maps
-    // with PAT=1 yet. Without PAT the power-on PCD/PWT meanings stay and WC
-    // requests fall back to UC (`effective_type`).
+    // toggling CR4.PGE), CR0.CD=0 and CR0.NW=0. Preserve CR0.WP and every
+    // unrelated CR0 bit. Only entries 4-7 change and nothing maps with PAT=1
+    // yet. Without PAT the power-on PCD/PWT meanings stay and WC requests
+    // fall back to UC (`effective_type`).
     let pat = caps.pat;
     if pat {
         let interrupts = super::disable_interrupts_saved();
         unsafe {
             let cr0: u64;
             asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-            asm!("mov cr0, {}", in(reg) cr0 | CR0_CD, options(nostack, preserves_flags));
+            asm!(
+                "mov cr0, {}",
+                in(reg) (cr0 | CR0_CD) & !CR0_NW,
+                options(nostack, preserves_flags)
+            );
             asm!("wbinvd", options(nostack, preserves_flags));
             wrmsr(PAT_MSR, PAT_VALUE);
             asm!("wbinvd", options(nostack, preserves_flags));
             flush_all_tlb();
-            asm!("mov cr0, {}", in(reg) cr0 & !CR0_CD, options(nostack, preserves_flags));
+            let current_cr0: u64;
+            asm!(
+                "mov {}, cr0",
+                out(reg) current_cr0,
+                options(nomem, nostack, preserves_flags)
+            );
+            asm!(
+                "mov cr0, {}",
+                in(reg) current_cr0 & !(CR0_CD | CR0_NW),
+                options(nostack, preserves_flags)
+            );
         }
         super::restore_interrupts(interrupts);
         PAT_ENABLED.store(true, Ordering::Relaxed);
@@ -140,7 +157,7 @@ pub unsafe fn init(caps: super::cpu::CpuCaps) -> PagingFeatures {
 }
 
 /// Sample the live controls after paging and PAT initialization.
-pub fn protection_status() -> (bool, bool, bool) {
+pub fn protection_status() -> (bool, bool, bool, bool) {
     let cr0: u64;
     let efer: u64;
     // SAFETY: read-only queries in long mode at CPL0. EFER exists in long mode.
@@ -148,7 +165,12 @@ pub fn protection_status() -> (bool, bool, bool) {
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
         efer = rdmsr(EFER_MSR);
     }
-    (cr0 & CR0_WP != 0, efer & EFER_NXE != 0, cr0 & CR0_CD != 0)
+    (
+        cr0 & CR0_WP != 0,
+        efer & EFER_NXE != 0,
+        cr0 & CR0_CD != 0,
+        cr0 & CR0_NW != 0,
+    )
 }
 
 /// Current IA32_PAT value (0 when the CPU has no PAT).

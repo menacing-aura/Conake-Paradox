@@ -59,7 +59,7 @@ MARKERS = [
     r"memory modern: DMA contract \(synthetic, no device\): .*: PASS",
     r"memory modern: audit: \d+ kernel leaves: no W\+X, no USER, \d+ non-WB leaves each matching its memory-type reservation and none aliasing RAM; direct map \d+ x 2 MiB \+ \d+ x 4 KiB \(no 1 GiB\), every page supervisor, NX, WB, wholly RAM; \d+ kernel text/rodata aliases all 4 KiB read-only: PASS",
     r"memory modern: MAXPHYADDR=\d+ linear=\d+ NX=(true|false) PAT=(true|false) PGE=(true|false) 1G-cap=(true|false)",
-    r"memory modern: CR0\.WP=(true|false) EFER\.NXE=(true|false) CR0\.CD=(true|false) IA32_PAT=0x[0-9a-f]+",
+    r"memory modern: CR0\.WP=(true|false) EFER\.NXE=(true|false) CR0\.CD=(true|false) CR0\.NW=(true|false) IA32_PAT=0x[0-9a-f]+",
     r"memory modern: Direct-map leaves: 2M=\d+ 4K=\d+ 1G=0",
     r"memory modern: PMM limit=0x[0-9a-f]+ highest frame base=0x[0-9a-f]+",
     r"memory modern: Normal=\d+ KiB AP trampoline=0x[0-9a-f]+",

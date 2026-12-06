@@ -239,9 +239,12 @@ Extra things to record:
 
 - COM1 or a photo of boot telemetry: MAXPHYADDR (expect 36 bits), linear
   width, NX/PAT/PGE/1 GiB-page capabilities (1 GiB pages detected but unused),
-  CR0.WP/CD, EFER.NXE, raw IA32_PAT, direct-map 2 MiB/4 KiB/1 GiB leaf
+  CR0.WP/CD/NW, EFER.NXE, raw IA32_PAT, direct-map 2 MiB/4 KiB/1 GiB leaf
   counts (1 GiB count must be zero), managed limit, highest managed frame,
   Normal-zone size, and AP trampoline physical page.
+- Firmware MTRR ranges are not inspected by the kernel or proven by QEMU.
+  Before physical validation, compare effective MTRR ranges with planned
+  2 MiB direct-map spans and record uncertainty or any real conflict.
 - `memory: zones: ... Normal N KiB` (Normal must be non-zero with 8 GiB).
 - That checkpoint 5 (address space) passes: the PDX-008M self-test (PAT,
   >4 GiB frame, zones, contiguous, mapping-only MMIO audit, page-table audit,

@@ -912,7 +912,7 @@ static CHECKPOINT: crate::sync::IrqLock<Option<[crate::diag::Line; 5]>> =
 fn record_checkpoint([giant, large, small]: [u64; 3]) {
     let caps = arch::cpu::caps();
     let stats = frame_stats();
-    let (wp, nxe, cd) = paging::protection_status();
+    let (wp, nxe, cd, nw) = paging::protection_status();
     let line = |args: core::fmt::Arguments<'_>| {
         let mut line = crate::diag::Line::new();
         line.write_fmt(args).expect("checkpoint line");
@@ -925,7 +925,7 @@ fn record_checkpoint([giant, large, small]: [u64; 3]) {
             caps.phys_bits, caps.linear_bits, caps.nx, caps.pat, caps.pge, caps.page_1g
         )),
         line(format_args!(
-            "CR0.WP={wp} EFER.NXE={nxe} CR0.CD={cd} IA32_PAT={:#018x}",
+            "CR0.WP={wp} EFER.NXE={nxe} CR0.CD={cd} CR0.NW={nw} IA32_PAT={:#018x}",
             paging::pat_msr()
         )),
         line(format_args!(
@@ -943,8 +943,8 @@ fn record_checkpoint([giant, large, small]: [u64; 3]) {
         )),
     ];
     check!(
-        wp && nxe && !cd,
-        "unexpected paging controls WP={wp} NXE={nxe} CD={cd}"
+        wp && nxe && !cd && !nw,
+        "unexpected paging controls WP={wp} NXE={nxe} CD={cd} NW={nw}"
     );
     if arch::platform::detect() == arch::platform::Platform::BareMetal {
         *CHECKPOINT.lock() = Some(lines);
